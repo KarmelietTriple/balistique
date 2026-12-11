@@ -409,6 +409,128 @@ console.log('\n10. Thèmes');
   await shot(pg, '16-plus-themes-320'); await small.close();
 }
 
+
+// ------------------------------------------------------------------ 11. étape 3 : Coriolis, dérive gyroscopique, multi-BC
+console.log('\n11. Étape 3 : Coriolis, dérive gyroscopique, multi-BC');
+{
+  const SB = await import('../js/store.js'), EB = await import('../js/ballistics.js');
+  // .308 G7 à 1000 m (là où ces effets comptent), air standard sec, correction affichée en mrad
+  const rifle = () => {
+    Object.assign(s.profiles[0], { name: '308 · G7', ammo: 'test', bcModel: 'G7', bc: 0.218, v0: 800, vTemp: 15, massG: 10.89, diaMm: 7.82, lenMm: 31, twistIn: 11, clickVal: 0.1, clickUnit: 'mrad', sightCm: 4, sightOk: true, zeroDist: 100, zeroT: 15, zeroP: 1013.25, zeroRH: 0 });
+    s.weather = { T: 15, P: 1013.25, RH: 0, at: Date.now(), src: 'manual' }; s.dist = 1000; s.unit = 'mrad'; s.wind = { speed: 0, dir: 0 }; s.azimuth = null;
+  };
+  const { ctx, page, net } = await open();
+  await patchState(page, rifle);
+  const vals = async () => (await page.locator('.big .val').allInnerTexts()).map((t) => parseFloat(t.replace('−', '-')));
+  const base = await vals();
+  check(base.length === 2 && base[0] > 10 && base[1] === 0, '.308 à 1000 m : correction de base affichée, sans dérive', base.join(' / ') + ' mrad');
+  check((await page.locator('text=Inclus dans les corrections').count()) === 0, 'rien d\'activé : aucune carte « Inclus dans les corrections » (écran Tir inchangé)');
+
+  // --- Coriolis : feuille, GPS, aperçu, enregistrement
+  await tab(page, 'plus');
+  check(/Désactivé/.test(await text(page, '[data-act=coriolis]')), 'Plus : Coriolis « Désactivé » par défaut');
+  await page.click('[data-act=coriolis]'); await page.waitForSelector('dialog[open] #gps');
+  check(/Renseigne la latitude et le cap/.test(await text(page, '#corTxt')), 'sans latitude ni cap : l\'aperçu le dit au lieu d\'inventer');
+  await page.click('#gps');
+  await page.waitForFunction(() => document.querySelector('dialog [name=lat]').value === '48.9');
+  await page.fill('dialog [name=az]', '90');
+  const prev = await text(page, '#corTxt');
+  check(/À 1000 m \(profil actif\), Coriolis modifie la correction de : dérive \d\.\d\d mrad à gauche ; hauteur \d\.\d\d mrad plus bas\./.test(prev), 'aperçu en direct : hémisphère nord → dérive à gauche, tir vers l\'est → plus bas', prev);
+  check(await noOverflow(page), 'feuille Coriolis : pas de débordement (390 px)'); await shot(page, '17-coriolis');
+  await page.fill('dialog [name=lat]', '95'); await page.click('dialog button[type=submit]');
+  check(/entre −90° et 90°/.test(await text(page, 'dialog .err')) && (await page.locator('dialog[open]').count()) === 1, 'latitude hors plage refusée, la feuille reste ouverte');
+  await page.fill('dialog [name=lat]', '48.9'); await page.check('dialog [name=on]');
+  await page.fill('dialog [name=az]', ''); await page.click('dialog button[type=submit]');
+  check(/renseigne la latitude et le cap/.test(await text(page, 'dialog .err')), 'activer sans cap de tir : refusé avec un message');
+  await page.fill('dialog [name=az]', '90'); await page.click('dialog button[type=submit]');
+  await page.waitForSelector('dialog[open]', { state: 'detached' }).catch(() => {});
+  let st = await state(page);
+  check(st.coriolis.on === true && st.coriolis.lat === 48.9 && st.azimuth === 90, 'réglage enregistré : actif, latitude 48.9°, cap 90°', JSON.stringify(st.coriolis));
+  check(net.weather.length === 0 && net.other.length === 0, 'le GPS de la feuille Coriolis ne contacte aucun service');
+  check(/Actif · 48\.9° N · cap 90°/.test(await text(page, '[data-act=coriolis]')), 'Plus : état « Actif · 48.9° N · cap 90° »');
+
+  await tab(page, 'tir');
+  const cor = await vals(), un = await page.locator('.big .un').allInnerTexts();
+  check(cor[0] < base[0] && cor[1] > 0 && /à gauche/.test(un[1]), 'écran Tir : correction plus basse (tir vers l\'est) et dérive à gauche (hémisphère nord)', `${base[0]} → ${cor[0]} mrad ; dérive ${cor[1]} ${un[1].replace(/\n/g, ' ')}`);
+  const adv = await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button');
+  check(/Coriolis : \d\.\d\d mrad à gauche · \d\.\d\d mrad plus bas/.test(adv) && !/Dérive gyroscopique|BC par vitesse/.test(adv), 'carte « Inclus dans les corrections » : part de Coriolis seule', adv.replace(/\n/g, ' | '));
+  await shot(page, '18-tir-coriolis');
+
+  // --- Coriolis activé mais cap manquant : jamais appliqué en silence
+  await patchState(page, () => { s.azimuth = null; });
+  const half = await vals();
+  check(half[0] === base[0] && half[1] === base[1] && /non appliqué/.test(await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button')), 'cap de tir effacé : Coriolis non appliqué, et la carte le signale');
+  await tab(page, 'plus');
+  check(/le cap de tir manque : non appliqué/.test(await text(page, '[data-act=coriolis]')), 'Plus : « le cap de tir manque : non appliqué »');
+  await patchState(page, () => { s.azimuth = 90; });
+
+  // --- profil : dérive gyroscopique et paliers de BC
+  await tab(page, 'plus'); await page.click('[data-act=editProfile]'); await page.waitForSelector('dialog [name=spin]');
+  check((await page.locator('dialog [name=spin]').inputValue()) === 'off' && (await page.locator('dialog [name=b0bc]').inputValue()) === '', 'fiche du profil : dérive gyroscopique « Désactivée », paliers vides');
+  await page.selectOption('dialog [name=spin]', 'right');
+  const fill = async (i, bc, v) => { await page.fill(`dialog [name=b${i}bc]`, bc); await page.fill(`dialog [name=b${i}v]`, v); };
+  await fill(0, '0.215', '612'); await page.click('dialog button[type=submit]');
+  check(/Un seul palier/.test(await text(page, 'dialog .err')), 'un seul palier : refusé');
+  await fill(1, '0.225', '612'); await page.click('dialog button[type=submit]');
+  check(/même vitesse/.test(await text(page, 'dialog .err')), 'deux paliers à la même vitesse : refusé');
+  await fill(1, '0.225', ''); await page.click('dialog button[type=submit]');
+  check(/Palier 2 : renseigne le BC et la vitesse/.test(await text(page, 'dialog .err')), 'palier à moitié rempli : refusé');
+  await fill(1, '0.225', '748'); await fill(2, '0.205', '1');                 // saisis dans le désordre : triés à l'enregistrement
+  check(await noOverflow(page), 'fiche du profil avec paliers : pas de débordement (390 px)'); await shot(page, '19-profil-paliers');
+  await page.click('dialog button[type=submit]'); await page.waitForSelector('dialog[open]', { state: 'detached' }).catch(() => {});
+  st = await state(page);
+  check(st.profiles[0].spin === 'right' && JSON.stringify(st.profiles[0].bcBands) === '[{"v":748,"bc":0.225},{"v":612,"bc":0.215},{"v":1,"bc":0.205}]', 'profil enregistré : dérive gyro à droite, 3 paliers triés par vitesse décroissante', JSON.stringify(st.profiles[0].bcBands));
+  check(/multi-BC ×3/.test(await text(page, '.screen')) && /dérive gyro à droite/.test(await text(page, '.screen')), 'Plus : le profil indique « multi-BC ×3 » et « dérive gyro à droite »');
+
+  await tab(page, 'tir');
+  const all = await vals(), lines = await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button');
+  check(/BC par vitesse : 3 paliers/.test(lines) && /Dérive gyroscopique : \d\.\d\d mrad à gauche/.test(lines) && /Coriolis :/.test(lines), 'carte « Inclus » : les trois effets', lines.replace(/\n/g, ' | '));
+  // l'écran doit afficher exactement ce que calcule le moteur pour cet état (câblage interface ↔ moteur)
+  const S3 = await state(page), e3 = SB.toEngine(S3.profiles[0]), ci = SB.coriolisOf(S3);
+  const exp = EB.shot(e3, EB.makeZero(e3), { atm: { T: S3.weather.T, P: S3.weather.P, RH: S3.weather.RH }, wind: S3.wind, eps: 0, coriolis: ci.active ? { lat: ci.lat, az: ci.az } : undefined }, S3.dist);
+  check(all[0] === Math.abs(+exp.elev.toFixed(2)) && all[1] === Math.abs(+exp.wind.toFixed(2)), 'l\'écran Tir affiche exactement le résultat du moteur (paliers + dérive gyro + Coriolis)', `${all.join(' / ')} contre ${Math.abs(exp.elev).toFixed(2)} / ${Math.abs(exp.wind).toFixed(2)} mrad`);
+  check(all[1] > cor[1] && /à gauche/.test((await page.locator('.big .un').allInnerTexts())[1]), 'la dérive gyroscopique s\'ajoute : plus de correction à gauche qu\'avec Coriolis seul', `${cor[1]} → ${all[1]} mrad`);
+  await shot(page, '20-tir-complet');
+
+  // --- tableau et exports : disent ce qui est compris, jamais la latitude
+  await tab(page, 'tableau'); await page.click('[data-act=exportSheet]');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('dialog [data-kind=csv][data-how=download]')]);
+  const cp = join(SHOTS || '/tmp', 'e2e-etape3.csv'); await dl.saveAs(cp);
+  const csv = readFileSync(cp, 'utf8');
+  check(/inclus : BC par vitesse, dérive gyroscopique, Coriolis/.test(csv.split('\r\n')[1]) && !/48[.,]9/.test(csv), 'CSV : la deuxième ligne liste les effets compris, sans la latitude', csv.split('\r\n')[1]);
+  await page.click('dialog [data-act=closeSheet]');
+
+  // --- sauvegarde : « activé » oui, latitude non ; restauration sans latitude
+  const bk = await page.evaluate(async () => {
+    const { exportData, sanitize } = await import('./js/store.js');
+    const S = JSON.parse(localStorage.getItem('ballistique.v1')), txt = JSON.stringify(exportData(S));
+    return { txt, back: sanitize(JSON.parse(txt)).coriolis, az: sanitize(JSON.parse(txt)).azimuth, spin: sanitize(JSON.parse(txt)).profiles[0].spin };
+  });
+  check(!/48\.9|"lat"/.test(bk.txt) && bk.back.on === true && bk.back.lat === null && bk.az === 90 && bk.spin === 'right', 'sauvegarde : Coriolis « activé » conservé, latitude absente du fichier et après restauration', JSON.stringify(bk.back));
+
+  // --- retour au calcul de base : tout désactivé redonne exactement les chiffres du départ
+  await patchState(page, () => { s.coriolis = { on: false, lat: null }; s.profiles[0].spin = 'off'; s.profiles[0].bcBands = []; });
+  const back = await vals();
+  check(back[0] === base[0] && back[1] === base[1] && (await page.locator('text=Inclus dans les corrections').count()) === 0, 'tout désactivé : les chiffres de départ reviennent, la carte disparaît', back.join(' / '));
+
+  // --- anciens profils (sans les champs de l'étape 3) : l'application les lit sans erreur
+  await patchState(page, () => { delete s.profiles[0].spin; delete s.profiles[0].bcBands; delete s.coriolis; });
+  const old = await vals();
+  await tab(page, 'plus'); await page.click('[data-act=editProfile]'); await page.waitForSelector('dialog [name=spin]');
+  check(old[0] === base[0] && (await page.locator('dialog [name=spin]').inputValue()) === 'off', 'profil enregistré avant l\'étape 3 : mêmes chiffres, dérive gyroscopique « Désactivée »');
+  await ctx.close();
+
+  // --- petit écran (320 px)
+  const small = await browser.newContext({ viewport: { width: 320, height: 640 }, serviceWorkers: 'block' });
+  const pg = await small.newPage(); await pg.goto(BASE); await pg.waitForSelector('nav'); await tab(pg, 'plus');
+  await pg.click('[data-act=coriolis]'); await pg.waitForSelector('dialog[open] #gps');
+  check(await noOverflow(pg), 'feuille Coriolis : pas de débordement à 320 px'); await shot(pg, '21-coriolis-320');
+  await pg.click('dialog [data-act=closeSheet]'); await pg.click('[data-act=editProfile]'); await pg.waitForSelector('dialog [name=b0bc]');
+  await pg.locator('dialog [name=b3v]').scrollIntoViewIfNeeded();
+  check(await noOverflow(pg), 'fiche du profil avec paliers : pas de débordement à 320 px'); await shot(pg, '22-profil-320');
+  await small.close();
+}
+
 console.log(`\n${problems.length ? 'Erreurs de page :\n  ' + problems.join('\n  ') + '\n' : ''}`);
 check(problems.length === 0, 'aucune erreur JavaScript ni erreur console pendant tout le parcours');
 await browser.close(); server.close();

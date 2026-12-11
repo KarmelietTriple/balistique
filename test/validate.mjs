@@ -2,6 +2,7 @@
 //   A. références Strelok Pro fournies pour le profil CZ457 / RWS Rifle Match 40 gr
 //   B. recoupement avec une implémentation indépendante (py_ballisticcalc, voir gen_xcheck.py)
 //   C. tests de bon sens physique (signes, cohérence, site)
+//   D. étape 3 : Coriolis, dérive gyroscopique, multi-BC (recoupement py_ballisticcalc + formules exactes + propriétés)
 import { readFileSync } from 'node:fs';
 import * as B from '../js/ballistics.js';
 
@@ -11,6 +12,7 @@ const check = (ok, label, detail = '') => {
   total++; if (!ok) fails++;
   console.log(`${ok ? '  ok ' : ' FAIL'}  ${label}${detail ? '  — ' + detail : ''}`);
 };
+const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
 const f = (x, n = 1) => (x === null || x === undefined ? '  –  ' : x.toFixed(n));
 
 // ------------------------------------------------------------------ A. Strelok
@@ -112,6 +114,116 @@ check(sCold.v < s0.v && Math.abs(B.v0At(ps, 0) - 315) < 1e-9, 'sensibilité de l
 const e10 = 10 * Math.PI / 180, inc = at(100, { eps: e10 }), flat = at(100 * Math.cos(e10));
 check(Math.abs(inc.elev / flat.elev - 1) < 0.03, 'site +10° ≈ règle du cosinus (±3 %)', `${inc.elev.toFixed(3)} vs ${flat.elev.toFixed(3)} mrad`);
 check(Math.abs(at(100, { eps: -e10 }).elev - inc.elev) < 0.01 * Math.abs(inc.elev), 'site −10° ≈ site +10° (symétrie)');
+
+
+// ------------------------------------------------------------------ D. étape 3
+console.log('\nD. Étape 3 : Coriolis, dérive gyroscopique, multi-BC');
+const C0 = 340.294;                     // vitesse du son standard de la bibliothèque (15 °C), pour convertir ses seuils en Mach
+const cases3 = JSON.parse(readFileSync(new URL('./xcheck-step3.json', import.meta.url)));
+const mk3 = (c) => ({
+  ...mk(c), twist: Math.abs(c.twist_in) * IN, spin: c.twist_in < 0 ? -1 : 1,
+  drag: c.bands ? { model: c.drag, bands: c.bands.map(([bc, m]) => ({ bc, v: m * C0 })) } : { model: c.drag, bc: c.bc }
+});
+for (const c of cases3) {
+  const p = mk3(c), z = B.makeZero(p);
+  let dv = 0, dm = 0, dmRaw = 0, dw = 0, dwRaw = 0, dt = 0;
+  for (const r of c.rows) {
+    const cond = { atm: { T: c.T, P: c.P, RH: c.RH }, eps: 0, wind: c.wind ? { speed: c.wind[0], dir: (c.wind[1] + 180) % 360 } : { speed: 0, dir: 0 },
+      coriolis: c.lat !== null ? { lat: c.lat, az: c.az } : undefined };
+    const s = B.shot(p, z, cond, r.D), moa = B.mradToMoa(s.elev), wmoa = B.mradToMoa(s.wind);
+    dv = Math.max(dv, Math.abs(s.v - r.v) / r.v); dt = Math.max(dt, Math.abs(s.t - r.t));
+    dm = Math.max(dm, Math.abs(moa - r.moa) - 0.005 * Math.abs(r.moa)); dmRaw = Math.max(dmRaw, Math.abs(moa - r.moa));
+    dw = Math.max(dw, Math.abs(wmoa - r.wind_moa) - 0.01 * Math.abs(r.wind_moa)); dwRaw = Math.max(dwRaw, Math.abs(wmoa - r.wind_moa));
+  }
+  const detail = `écarts max : vitesse ${(dv * 100).toFixed(2)} %  hauteur ${dmRaw.toFixed(3)} MOA  dérive ${dwRaw.toFixed(3)} MOA  temps ${(dt * 1000).toFixed(1)} ms`;
+  if (c.native) check(dv < 0.003 && dmRaw < 0.25 && dwRaw < 0.02 && dt < 0.004, c.name + ' [corroboration]', detail + ' — la bibliothèque lisse l\'échelon sur un pas de table (≈ 17 m/s)');
+  else check(dv < 0.004 && dm < 0.05 && dw < 0.02 && dt < 0.004, c.name, detail);
+}
+// Dérive gyroscopique : les cas sans vent de la partie B (la bibliothèque l'y inclut) avec la rayure à droite activée.
+{
+  let worst = 0, n = 0;
+  for (const c of cases.filter((x) => !x.wind && !x.look_deg)) {
+    const p = { ...mk(c), spin: 1 }, z = B.makeZero(p);
+    for (const r of c.rows) {
+      const s = B.shot(p, z, { atm: { T: c.T, P: c.P, RH: c.RH }, wind: { speed: 0, dir: 0 }, eps: 0 }, r.D);
+      worst = Math.max(worst, Math.abs(B.mradToMoa(s.wind) - r.wind_moa) - 0.01 * Math.abs(r.wind_moa)); n++;
+    }
+  }
+  check(worst < 0.01, `dérive gyroscopique (Litz) : ${n} points .22 LR, .308, 6.5, froid/altitude, recoupés`, `écart max ${worst.toFixed(4)} MOA au-delà de 1 %`);
+}
+
+// Coriolis : formules exactes. Sans traînée (BC 10^6) la balle garde sa vitesse : dérive = ω·sin(lat)·D·T, Eötvös = ω·cos(lat)·sin(cap)·D·T.
+{
+  const base = mk(byName['308 G7 standard']), dry = { ...base, drag: { model: 'G7', bc: 1e6 } };
+  const zd = B.makeZero(dry), T15 = { T: 15, P: 1013.25, RH: 0 }, Dm = 1000;
+  const sh = (p, z, co) => B.shot(p, z, { atm: T15, wind: { speed: 0, dir: 0 }, eps: 0, coriolis: co }, Dm);
+  const o0 = sh(dry, zd), n45 = sh(dry, zd, { lat: 45, az: 0 }), e45 = sh(dry, zd, { lat: 45, az: 90 });
+  const Tf = o0.t, zExp = B.OMEGA * Math.sin(45 * Math.PI / 180) * Dm * Tf * 100;          // cm
+  const dzCm = -(n45.windCm - o0.windCm), dyCm = -(e45.elevCm - o0.elevCm);
+  check(Math.abs(dzCm / zExp - 1) < 0.015, 'sans traînée, 45° N, tir au nord à 1000 m : déviation = ω·sin(lat)·D·T (±1.5 %)', `${dzCm.toFixed(2)} cm contre ${zExp.toFixed(2)} cm, T = ${Tf.toFixed(3)} s`);
+  const yExp = B.OMEGA * Math.cos(45 * Math.PI / 180) * Dm * Tf * 100;
+  check(Math.abs(dyCm / yExp - 1) < 0.015, 'sans traînée, 45° N, tir à l\'est à 1000 m : Eötvös = ω·cos(lat)·D·T (±1.5 %), balle plus haute', `${dyCm.toFixed(2)} cm contre ${yExp.toFixed(2)} cm`);
+}
+{
+  const p = { ...mk(byName['308 G7 standard']), spin: 0 }, z = B.makeZero(p), A = { T: 15, P: 1013.25, RH: 0 };
+  const at = (co, D = 1000) => B.shot(p, z, { atm: A, wind: { speed: 0, dir: 0 }, eps: 0, coriolis: co }, D);
+  const o = at(undefined);
+  const dz = (co) => at(co).wind - o.wind, dy = (co) => at(co).elev - o.elev;
+  // pas d'antisymétrie parfaite : le terme −2·Ωx·vy (vitesse verticale) a le même signe dans les deux hémisphères (≈ 1 %, la bibliothèque aussi)
+  check(dz({ lat: 45, az: 0 }) < 0 && dz({ lat: -45, az: 0 }) > 0 && Math.abs(dz({ lat: 45, az: 0 }) + dz({ lat: -45, az: 0 })) < 0.03 * Math.abs(dz({ lat: 45, az: 0 })),
+    'hémisphère nord : la balle dévie à droite (correction à gauche, −) ; hémisphère sud : l\'inverse, à 3 % près', `${dz({ lat: 45, az: 0 }).toFixed(4)} / ${dz({ lat: -45, az: 0 }).toFixed(4)} mrad`);
+  check(Math.abs(dz({ lat: 0, az: 90 })) < 1e-6 && Math.abs(dz({ lat: 0, az: 0 })) < 0.003, 'à l\'équateur : aucune déviation horizontale en tirant vers l\'est ; négligeable vers le nord', `${dz({ lat: 0, az: 90 }).toExponential(1)} / ${dz({ lat: 0, az: 0 }).toExponential(1)} mrad`);
+  check(Math.abs(dz({ lat: 45, az: 0 }) / dz({ lat: 45, az: 90 }) - 1) < 0.02 && Math.abs(dz({ lat: 45, az: 0 }) / dz({ lat: 45, az: 225 }) - 1) < 0.02, 'la déviation horizontale ne dépend pas du cap (±2 %)');
+  check(Math.abs(dz({ lat: 30, az: 0 }) / dz({ lat: 60, az: 0 }) - Math.sin(Math.PI / 6) / Math.sin(Math.PI / 3)) < 0.01, 'la déviation horizontale est proportionnelle à sin(latitude)', (dz({ lat: 30, az: 0 }) / dz({ lat: 60, az: 0 })).toFixed(3));
+  const east = dy({ lat: 45, az: 90 }), west = dy({ lat: 45, az: 270 });
+  check(east < 0 && west > 0 && Math.abs(east + west) < 0.02 * Math.abs(east), 'Eötvös : tir vers l\'est → balle plus haute (correction −), vers l\'ouest → plus basse (+), symétriques', `${east.toFixed(4)} / ${west.toFixed(4)} mrad`);
+  check(Math.abs(dy({ lat: 45, az: 0 })) < 0.02 * Math.abs(east) && Math.abs(dy({ lat: 45, az: 180 })) < 0.02 * Math.abs(east), 'tir vers le nord ou le sud : pas d\'effet vertical', `${dy({ lat: 45, az: 0 }).toExponential(1)} mrad`);
+  check(Math.abs(dy({ lat: 90, az: 90 })) < 1e-3 * Math.abs(east) && Math.abs(dy({ lat: 0, az: 90 })) > Math.abs(east), 'Eötvös nul au pôle, maximal à l\'équateur');
+  const om = B.coriolisOmega(45, 0), om2 = B.coriolisOmega(0, 90);
+  check(near(om[0], B.OMEGA * Math.SQRT1_2, 1e-12) && near(om[1], B.OMEGA * Math.SQRT1_2, 1e-12) && Math.abs(om[2]) < 1e-18 && near(om2[2], -B.OMEGA, 1e-12) && Math.abs(om2[0]) < 1e-12 && Math.abs(om2[1]) < 1e-18,
+    'vecteur rotation : (devant, haut, droite) = ω·(cos lat·cos cap, sin lat, −cos lat·sin cap)');
+  const same = (a, b) => a.elev === b.elev && a.wind === b.wind && a.v === b.v;
+  check(same(at({ lat: NaN, az: 0 }), o) && same(at({ lat: 45, az: undefined }), o) && same(at(null), o), 'latitude ou cap invalides : Coriolis ignoré, jamais de NaN');
+  check(Math.abs(B.shot(p, z, { atm: A, wind: { speed: 0, dir: 0 }, eps: 0, coriolis: { lat: 45, az: 90 } }, 100).elev) < 0.01, 'le zéro ignore Coriolis : à 100 m (zéro), l\'effet est < 0.01 mrad');
+}
+// Dérive gyroscopique : signes, symétrie, indépendance du zéro
+{
+  const p0 = { ...mk(byName['308 G7 standard']), spin: 0 }, z0 = B.makeZero(p0), A = { T: 15, P: 1013.25, RH: 0 };
+  const cnd = { atm: A, wind: { speed: 0, dir: 0 }, eps: 0 };
+  const off = B.shot(p0, z0, cnd, 800), rh = B.shot({ ...p0, spin: 1 }, z0, cnd, 800), lh = B.shot({ ...p0, spin: -1 }, z0, cnd, 800);
+  check(off.wind === 0 && off.spin === 0, 'dérive gyroscopique désactivée : aucune dérive sans vent', `${off.wind} mrad`);
+  check(rh.wind < 0 && lh.wind > 0 && near(rh.wind, -lh.wind, 1e-12), 'rayures à droite : la balle dérive à droite (correction à gauche, −) ; à gauche : l\'inverse', `${rh.wind.toFixed(4)} / ${lh.wind.toFixed(4)} mrad`);
+  check(near(rh.wind, rh.spin, 1e-12) && rh.elev === off.elev && rh.v === off.v, 'sans vent, « spin » = toute la dérive ; la hauteur et la vitesse ne changent pas');
+  const w = { ...cnd, wind: { speed: 5, dir: 90 } };
+  const a = B.shot({ ...p0, spin: 1 }, z0, w, 800), b = B.shot(p0, z0, w, 800);
+  check(Math.abs((a.wind - b.wind) / rh.spin - 1) < 1e-3, 'avec du vent : la dérive gyroscopique s\'ajoute à celle du vent (à 0.1 % près : le vent change un peu le temps de vol)', `${(a.wind - b.wind).toFixed(5)} contre ${rh.spin.toFixed(5)} mrad`);
+  const r5 = B.shot({ ...p0, spin: 1 }, z0, cnd, 500), r10 = B.shot({ ...p0, spin: 1 }, z0, cnd, 1000);
+  check(near(r10.windCm / r5.windCm, Math.pow(r10.t / r5.t, 1.83), 1e-3), 'la dérive croît comme t^1.83 (Litz)', `${(r10.windCm / r5.windCm).toFixed(3)} contre ${Math.pow(r10.t / r5.t, 1.83).toFixed(3)}`);
+  check(B.makeZero({ ...p0, spin: 1 }).theta === z0.theta, 'le zéro ne dépend pas de la dérive gyroscopique');
+}
+
+// Multi-BC
+{
+  const p = mk(byName['308 G7 standard']), A = { T: 15, P: 1013.25, RH: 0 }, cnd = { atm: A, wind: { speed: 0, dir: 0 }, eps: 0 };
+  const one = (bc) => ({ ...p, drag: { model: 'G7', bc } }), multi = (bands) => ({ ...p, drag: { model: 'G7', bands } });
+  const run = (pp, D) => B.shot(pp, B.makeZero(pp), cnd, D);
+  const kd = B.makeDrag({ model: 'G1', bands: [{ v: 0, bc: 0.2 }, { v: 600, bc: 0.3 }, { v: 400, bc: 0.25 }] });
+  check(kd(1, 600) === kd(1, 700) && kd(1, 599.9) === kd(1, 400) && kd(1, 399.9) === kd(1, 100) && kd(1, 700) < kd(1, 500) && kd(1, 500) < kd(1, 300),
+    'palier : le BC d\'un seuil vaut pour v ≥ seuil (inclus) jusqu\'au seuil suivant ; sous le plus bas, le plus bas continue', 'seuils 600 / 400 / 0 m/s');
+  const kd1 = B.makeDrag({ model: 'G7', bands: [{ v: 300, bc: 0.22 }] }), kdS = B.makeDrag({ model: 'G7', bc: 0.22 });
+  check(kd1(1.5, 100) === kdS(1.5, 100) && kd1(1.5, 900) === kdS(1.5, 900), 'un seul palier = BC unique');
+  const s1 = run(one(0.23), 100), sm = run(multi([{ v: 600, bc: 0.23 }, { v: 1, bc: 0.20 }]), 100);
+  check(sm.elev === s1.elev && sm.v === s1.v && sm.t === s1.t, 'tant que la vitesse reste ≥ au seuil, le palier bas n\'a aucun effet (100 m : identique au BC unique, à l\'octet près)', `v = ${s1.v.toFixed(1)} m/s > 600`);
+  const hi = run(one(0.23), 1000), lo = run(one(0.20), 1000), mid = run(multi([{ v: 600, bc: 0.23 }, { v: 1, bc: 0.20 }]), 1000);
+  check(hi.elev < mid.elev && mid.elev < lo.elev && hi.v > mid.v && mid.v > lo.v, '1000 m : le multi-BC est entre les deux BC uniques (haut plus fort, vitesse plus faible)', `${hi.elev.toFixed(2)} < ${mid.elev.toFixed(2)} < ${lo.elev.toFixed(2)} mrad`);
+  const shuffled = run(multi([{ v: 1, bc: 0.20 }, { v: 600, bc: 0.23 }]), 1000);
+  check(shuffled.elev === mid.elev, 'l\'ordre des paliers n\'a pas d\'importance');
+  const zA = B.makeZero(multi([{ v: 600, bc: 0.23 }, { v: 1, bc: 0.20 }]));
+  const z1 = B.makeZero(one(0.23)), zl = B.makeZero(one(0.20));
+  const pz = (pp) => ({ ...pp, zero: { ...pp.zero, dist: 900 } });
+  const zFar = B.makeZero(pz(multi([{ v: 600, bc: 0.23 }, { v: 1, bc: 0.20 }]))), zFar1 = B.makeZero(pz(one(0.23))), zFarL = B.makeZero(pz(one(0.20)));
+  check(zA.theta === z1.theta && zFar.theta > zFar1.theta && zFar.theta < zFarL.theta, 'le zéro utilise aussi les paliers (zéro à 900 m entre les deux BC uniques ; à 100 m identique)');
+}
 
 console.log(`\n${total - fails}/${total} contrôles réussis${fails ? ' — ' + fails + ' ÉCHEC(S)' : ''}`);
 process.exit(fails ? 1 : 0);

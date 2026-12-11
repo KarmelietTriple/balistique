@@ -13,7 +13,9 @@ export function czProfile() {
     massG: 2.592, diaMm: 5.59, lenMm: 12.19, twistIn: 12,
     scope: 'ED-PRS 5-25x56', focal: 'FFP', clickVal: 0.1, clickUnit: 'mrad',
     sightCm: 5.0, sightOk: false,
-    zeroDist: 50, zeroT: 15, zeroP: 1000, zeroRH: 78
+    zeroDist: 50, zeroT: 15, zeroP: 1000, zeroRH: 78,
+    spin: 'off',            // dérive gyroscopique : 'off' | 'right' (rayures à droite) | 'left'
+    bcBands: []             // multi-BC : [{ v (m/s), bc }], vide = BC unique (voir bandsOf)
   };
 }
 
@@ -30,7 +32,8 @@ export function defaults() {
     presets: [50, 75, 100, 125, 150],
     folders: [folder], folderId: folder.id, spotId: spot.id,
     table: { from: 50, to: 120, step: 10, cols: ['v', 'up', 'side'] },
-    theme: 'dark', wake: true
+    theme: 'dark', wake: true,
+    coriolis: { on: false, lat: null }          // la latitude n'est jamais écrite dans la sauvegarde (voir exportData)
   };
 }
 
@@ -50,14 +53,33 @@ export const THEMES = Object.keys(THEME_META);
 export const UNIT_KEYS = ['clicks', 'mrad', 'moa', 'cm'];
 
 // Fichier de sauvegarde. La position GPS n'en fait pas partie : un fichier qu'on envoie ne doit pas dire où on tire.
+// Pour la même raison la latitude du réglage Coriolis n'y est pas : seul « activé ou non » est conservé.
 export function exportData(state) {
-  const { weather: w, ...rest } = state;
-  const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' } }));
+  const { weather: w, coriolis: c, ...rest } = state;
+  const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' }, coriolis: { on: !!(c && c.on) } }));
   return { app: 'balistique', v: 1, exportedAt: new Date().toISOString(), data };
 }
 
 const fin = (x, a, b) => typeof x === 'number' && Number.isFinite(x) && x >= a && x <= b;
 const str = (x, fb) => (typeof x === 'string' && x.trim() ? x : fb);
+
+export const SPINS = ['off', 'right', 'left'];
+export const MAX_BANDS = 4;
+
+// Paliers de BC d'un fichier (entrée non fiable) → liste propre triée par vitesse décroissante, ou Error en français.
+// Vide = BC unique. Un seul palier n'a pas de sens (c'est le BC du profil) : refusé plutôt que deviné.
+export function checkBands(raw, name = '') {
+  if (raw === undefined || raw === null) return [];
+  const who = `Profil « ${name} » : `;
+  if (!Array.isArray(raw) || raw.length > MAX_BANDS) throw new Error(`${who}paliers de BC illisibles (${MAX_BANDS} au maximum).`);
+  const out = raw.map((b) => {
+    if (!b || !fin(b.v, 1, 1500) || !fin(b.bc, 0.01, 2)) throw new Error(`${who}palier de BC invalide (vitesse 1–1500 m/s, BC 0.01–2).`);
+    return { v: b.v, bc: b.bc };
+  });
+  if (out.length === 1) throw new Error(`${who}un seul palier de BC : en ajouter un second ou tout retirer.`);
+  if (new Set(out.map((b) => b.v)).size !== out.length) throw new Error(`${who}deux paliers de BC ont la même vitesse.`);
+  return out.sort((a, b) => b.v - a.v);
+}
 
 // Valide et normalise un fichier importé (entrée non fiable) → état complet, ou lève une Error en français.
 export function sanitize(raw) {
@@ -75,6 +97,8 @@ export function sanitize(raw) {
     if (POS.some((k) => !(q[k] > 0))) throw new Error(`Profil « ${q.name} » : valeur nulle ou négative là où elle doit être positive.`);
     if (!['G1', 'G7'].includes(q.bcModel) || !['mrad', 'moa'].includes(q.clickUnit) || !['FFP', 'SFP'].includes(q.focal)) throw new Error(`Profil « ${q.name} » : modèle de traînée, unité de clic ou plan focal inconnu.`);
     q.sightOk = !!q.sightOk;
+    if (!SPINS.includes(q.spin)) throw new Error(`Profil « ${q.name} » : réglage de dérive gyroscopique inconnu.`);
+    q.bcBands = checkBands(q.bcBands, q.name);
     return q;
   });
   const folders = Array.isArray(d.folders) && d.folders.length ? d.folders.slice(0, 50).map((f, i) => {
@@ -107,7 +131,8 @@ export function sanitize(raw) {
       step: fin(d.table && d.table.step, 1, 500) ? d.table.step : base.table.step,
       cols: Array.isArray(d.table && d.table.cols) && d.table.cols.length ? d.table.cols.filter((c) => typeof c === 'string').slice(0, 10) : base.table.cols
     },
-    wake: d.wake !== false
+    wake: d.wake !== false,
+    coriolis: { on: !!d.coriolis && d.coriolis.on === true, lat: fin(d.coriolis && d.coriolis.lat, -90, 90) ? d.coriolis.lat : null }
   };
 }
 
@@ -122,13 +147,26 @@ export function reticleOf(p) {
   };
 }
 
+// Paliers de BC utilisables d'un profil (au moins deux, sinon BC unique), triés par vitesse décroissante.
+export function bandsOf(p) {
+  const a = Array.isArray(p.bcBands) ? p.bcBands.filter((b) => b && fin(b.v, 1, 1500) && fin(b.bc, 0.01, 2)) : [];
+  return a.length >= 2 ? a.map((b) => ({ v: b.v, bc: b.bc })).sort((x, y) => y.v - x.v).slice(0, MAX_BANDS) : [];
+}
+
+// Réglage Coriolis : actif seulement si activé ET latitude ET cap de tir connus (jamais de valeur inventée).
+export function coriolisOf(state) {
+  const c = state.coriolis || {};
+  const lat = fin(c.lat, -90, 90) ? c.lat : null, az = fin(state.azimuth, 0, 360) ? state.azimuth % 360 : null;
+  return { on: c.on === true, lat, az, active: c.on === true && lat !== null && az !== null };
+}
+
 // Profil « terrain » → profil du moteur (unités SI).
 export function toEngine(p) {
-  const IN = 0.0254;
+  const IN = 0.0254, bands = bandsOf(p);
   return {
-    drag: { model: p.bcModel, bc: p.bc }, v0: p.v0, tRef: p.vTemp, tempSens: p.tempSens,
+    drag: bands.length ? { model: p.bcModel, bands } : { model: p.bcModel, bc: p.bc }, v0: p.v0, tRef: p.vTemp, tempSens: p.tempSens,
     sightHeight: p.sightCm / 100, mass: p.massG / 1000, diameter: p.diaMm / 1000, length: p.lenMm / 1000,
-    twist: p.twistIn * IN, click: { value: p.clickVal, unit: p.clickUnit },
+    twist: p.twistIn * IN, spin: p.spin === 'right' ? 1 : p.spin === 'left' ? -1 : 0, click: { value: p.clickVal, unit: p.clickUnit },
     zero: { dist: p.zeroDist, atm: { T: p.zeroT, P: p.zeroP, RH: p.zeroRH } }
   };
 }

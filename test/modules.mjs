@@ -1,13 +1,14 @@
 // Tests des modules sans DOM de l'étape 2.  Usage : node test/modules.mjs
 //   W. météo par position (Open-Meteo, fetch simulé)   R. réticule générique
 //   X. export CSV                                      S. sauvegarde / restauration
+//   E. étape 3 : réglages (dérive gyroscopique, paliers de BC, Coriolis) et leur sauvegarde
 //   P. cohérence du service worker (fichiers en cache)
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import * as B from '../js/ballistics.js';
 import * as W from '../js/weather.js';
 import * as R from '../js/reticle.js';
 import * as X from '../js/export.js';
-import { defaults, czProfile, exportData, sanitize, reticleOf, THEMES, THEME_META } from '../js/store.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, THEMES, THEME_META } from '../js/store.js';
 
 let fails = 0, total = 0;
 const check = (ok, label, detail = '') => {
@@ -168,6 +169,56 @@ console.log('\nS. Sauvegarde / restauration');
   const p = czProfile();
   check(JSON.stringify(reticleOf(p)) === '{"style":"ticks","unit":"mrad","mag":null,"magRef":null}', 'ancien profil sans réticule : dessin « traits », unité = celle du clic');
   check(reticleOf({ ...p, clickUnit: 'moa' }).unit === 'moa' && reticleOf({ ...p, reticle: { style: 'zzz', unit: 'q', mag: -1, magRef: 'x' } }).style === 'ticks', 'réglages de réticule invalides → valeurs par défaut');
+}
+
+// ------------------------------------------------------------------ E. étape 3
+console.log('\nE. Étape 3 : dérive gyroscopique, paliers de BC, Coriolis');
+{
+  const cz = czProfile(), e0 = toEngine(cz);
+  check(cz.spin === 'off' && Array.isArray(cz.bcBands) && cz.bcBands.length === 0 && defaults().coriolis.on === false && defaults().coriolis.lat === null,
+    'par défaut : dérive gyroscopique et paliers désactivés, Coriolis désactivé et sans latitude');
+  const sh = B.shot(e0, B.makeZero(e0), { atm: { T: 15, P: 1000, RH: 78 }, wind: { speed: 0, dir: 0 }, eps: 0 }, 100);
+  check(e0.spin === 0 && e0.drag.bc === 0.132 && !e0.drag.bands && Math.round(B.mradToClicks(sh.elev, e0.click)) === 22 && sh.wind === 0,
+    'profil par défaut → moteur : chiffres de l\'étape 2 inchangés (100 m = 22 clics, aucune dérive sans vent)', `${B.mradToClicks(sh.elev, e0.click).toFixed(2)} clics`);
+  const bp = { ...cz, bcBands: [{ v: 600, bc: 0.2 }, { v: 800, bc: 0.25 }, { v: 'x', bc: 0.1 }, null, { v: 500, bc: 0 }] };
+  check(JSON.stringify(bandsOf(bp)) === '[{"v":800,"bc":0.25},{"v":600,"bc":0.2}]', 'paliers utilisables : lignes invalides écartées, tri par vitesse décroissante');
+  check(bandsOf({ ...cz, bcBands: [{ v: 600, bc: 0.2 }] }).length === 0 && bandsOf({ ...cz, bcBands: 'x' }).length === 0 && bandsOf({}).length === 0, 'un seul palier, valeur non liste ou absente → BC unique');
+  const eb = toEngine({ ...cz, bcBands: [{ v: 600, bc: 0.2 }, { v: 800, bc: 0.25 }], spin: 'left' });
+  check(eb.drag.bands.length === 2 && eb.drag.bands[0].v === 800 && eb.drag.bc === undefined && eb.spin === -1 && toEngine({ ...cz, spin: 'right' }).spin === 1 && toEngine({ ...cz, spin: 'zzz' }).spin === 0 && toEngine({ ...cz, spin: undefined }).spin === 0,
+    'profil → moteur : paliers à la place du BC, rayures à gauche = −1, à droite = +1, valeur inconnue ou absente = 0');
+  // Coriolis : actif seulement si activé ET latitude ET cap connus
+  const C = (c, az) => coriolisOf({ coriolis: c, azimuth: az });
+  check(C({ on: true, lat: 45, az: 0 }, 90).active && !C({ on: false, lat: 45 }, 90).active && !C({ on: true, lat: null }, 90).active && !C({ on: true, lat: 45 }, null).active && !C(undefined, 90).active && !C({ on: 'oui', lat: 45 }, 90).active,
+    'Coriolis actif seulement si activé ET latitude ET cap de tir renseignés');
+  check(C({ on: true, lat: 45 }, 360).az === 0 && C({ on: true, lat: 91 }, 10).lat === null && !C({ on: true, lat: 91 }, 10).active && C({ on: true, lat: -33.5 }, 10).lat === -33.5, 'cap 360° = 0° ; latitude hors −90…90 ignorée ; sud négatif accepté');
+}
+{
+  const s = defaults();
+  s.coriolis = { on: true, lat: 47.3 }; s.azimuth = 135; Object.assign(s.profiles[0], { spin: 'left', bcBands: [{ v: 700, bc: 0.3 }, { v: 400, bc: 0.25 }] });
+  const file = exportData(s), txt = JSON.stringify(file);
+  check(!/47\.3|"lat"/.test(txt) && Object.keys(file.data.coriolis).join() === 'on' && file.data.coriolis.on === true, 'sauvegarde : Coriolis « activé » seulement, la latitude n\'est pas écrite', JSON.stringify(file.data.coriolis));
+  check(s.coriolis.lat === 47.3, 'l\'export ne modifie pas l\'état en mémoire');
+  const back = sanitize(JSON.parse(txt));
+  check(back.coriolis.on === true && back.coriolis.lat === null && back.azimuth === 135, 'restauration : activé conservé, latitude à redemander, cap de tir conservé');
+  check(JSON.stringify(back.profiles[0]) === JSON.stringify(s.profiles[0]) && back.profiles[0].spin === 'left' && back.profiles[0].bcBands.length === 2, 'aller-retour : dérive gyroscopique et paliers identiques');
+  check(sanitize({ ...JSON.parse(txt).data, coriolis: { on: true, lat: -33.5 } }).coriolis.lat === -33.5, 'un fichier écrit à la main avec une latitude valide la garde');
+}
+{
+  const good = () => JSON.parse(JSON.stringify(exportData(defaults())));
+  const ex = (mut) => { const f = good(); mut(f.data); return throws(() => sanitize(f)); };
+  const ok = (mut) => { const f = good(); mut(f.data); return sanitize(f); };
+  const b = (...a) => a.map(([v, bc]) => ({ v, bc }));
+  check(ex((d) => { d.profiles[0].spin = 'both'; }) && ok((d) => { d.profiles[0].spin = 3; }).profiles[0].spin === 'off', 'dérive gyroscopique inconnue → refusée ; valeur non textuelle → « désactivée »');
+  check(ex((d) => { d.profiles[0].bcBands = b([700, 0.3]); }) && ex((d) => { d.profiles[0].bcBands = b([700, 0.3], [700, 0.28]); }) && ex((d) => { d.profiles[0].bcBands = b([700, 0.3], [600, 0.29], [500, 0.28], [400, 0.27], [300, 0.26]); }),
+    'paliers : un seul, deux à la même vitesse, plus de 4 → refusés');
+  check(ex((d) => { d.profiles[0].bcBands = b([700, 0], [500, 0.3]); }) && ex((d) => { d.profiles[0].bcBands = b([0, 0.3], [500, 0.3]); }) && ex((d) => { d.profiles[0].bcBands = [{ v: 'x', bc: 'y' }, { v: 1, bc: 1 }]; }) && ex((d) => { d.profiles[0].bcBands = 'x'; }) && ex((d) => { d.profiles[0].bcBands = [null, null]; }),
+    'paliers : BC nul, vitesse nulle, texte, valeur non liste, éléments nuls → refusés');
+  check(JSON.stringify(ok((d) => { d.profiles[0].bcBands = b([400, 0.25], [700, 0.3]); }).profiles[0].bcBands) === '[{"v":700,"bc":0.3},{"v":400,"bc":0.25}]' && ok((d) => { d.profiles[0].bcBands = null; }).profiles[0].bcBands.length === 0, 'paliers valides triés par vitesse décroissante ; null = aucun');
+  const old = ok((d) => { delete d.coriolis; delete d.profiles[0].spin; delete d.profiles[0].bcBands; });
+  check(old.profiles[0].spin === 'off' && old.profiles[0].bcBands.length === 0 && old.coriolis.on === false && old.coriolis.lat === null, 'sauvegarde d\'avant l\'étape 3 : champs manquants remplacés par leurs valeurs par défaut');
+  const h = (c) => ok((d) => { d.coriolis = c; }).coriolis;
+  check(JSON.stringify([h('x'), h({ on: 'true', lat: 'x' }), h({ on: true, lat: 123 }), h(null)]) === JSON.stringify([{ on: false, lat: null }, { on: false, lat: null }, { on: true, lat: null }, { on: false, lat: null }]), 'réglage Coriolis invalide dans un fichier → valeurs par défaut');
+  check(Object.keys(sanitize(good())).sort().join() === Object.keys(defaults()).sort().join() && throws(() => checkBands(5, 'x')), 'état restauré : toujours exactement les champs attendus');
 }
 
 // ------------------------------------------------------------------ T. thèmes
