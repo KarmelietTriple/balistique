@@ -1,11 +1,15 @@
 // Interface : 5 onglets (Tir, Cibles, Tableau, Météo, Plus) + feuilles de saisie.
 import * as B from './ballistics.js';
-import { load, save, uid, esc, num, czProfile, toEngine } from './store.js';
+import * as W from './weather.js';
+import * as RET from './reticle.js';
+import * as X from './export.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet');
 let tab = 'tir';
+const wx = { busy: false, err: '', note: '' };     // actualisation météo en cours / dernière erreur / dernier message (non sauvegardés)
 const persist = () => save(S);
 
 // ------------------------------------------------------------------ calcul
@@ -61,8 +65,8 @@ function viewTir() {
   <button class="sq" data-act="tab" data-v="plus" aria-label="Réglages">${svg('M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5')}</button>
 </div>
 <div class="pad"><button class="card link" data-act="tab" data-v="meteo">
-  <span class="grow" style="display:flex;flex-direction:column;gap:3px"><span class="mono" style="font-size:17px;font-weight:500">${fx(w.T, w.T % 1 ? 1 : 0)} °C · ${fx(w.P, 0)} hPa · ${fx(w.RH, 0)} %</span>
-  <span class="sub" style="display:flex;align-items:center;gap:6px"><span class="dot" style="background:${mins > 60 ? 'var(--warn)' : 'var(--ok)'}"></span>Saisie manuelle · ${ago(w.at)}</span></span>${chev}</button></div>
+  <span class="grow" style="display:flex;flex-direction:column;gap:3px"><span class="mono wxv">${fx(w.T, w.T % 1 ? 1 : 0)} °C · ${fx(w.P, 0)} hPa · ${fx(w.RH, 0)} %</span>
+  <span class="sub" style="display:flex;align-items:center;gap:6px"><span class="dot" style="background:${mins > 60 ? 'var(--warn)' : 'var(--ok)'}"></span>${w.src === 'gps' ? 'Ma position · modèle en ligne' : 'Saisie manuelle'} · ${ago(w.at)}${wx.err ? ' · actualisation échouée' : ''}</span></span>${chev}</button></div>
 <div style="display:flex;align-items:center;justify-content:space-between;padding:18px 16px 8px">
   <span class="sub" style="font-size:14px">Correction à <b style="color:var(--tx);font-weight:600">${D} m</b></span>${unitSeg()}</div>`;
 
@@ -101,7 +105,20 @@ function viewTir() {
     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
       <button data-act="site" class="mono" style="background:none;border:0;padding:0;font-size:22px;font-weight:600;min-height:44px">${fx(S.site, 1)}°</button>
       <button class="btn sm" data-act="site" style="padding:0 10px;font-size:13px">Mesurer</button></div></div></div>`;
-  return head + cards + dist + mini;
+  return head + cards + dist + mini + reticleLink(K, s);
+}
+
+// Réticule : où placer la cible pour tenir la correction (voir js/reticle.js).
+function holdFor(K, s) {
+  const r = reticleOf(K.p), scale = RET.scaleFor(K.p.focal, r.mag, r.magRef);
+  if (!s.ok || scale !== scale) return { r, h: null };
+  return { r, h: RET.holdPoint({ elevMrad: s.elev, windMrad: s.wind, unit: r.unit, scale }) };
+}
+function reticleLink(K, s) {
+  const { r, h } = holdFor(K, s);
+  const txt = !s.ok ? '—' : h ? `Cible ${RET.describeHold(h, r.unit)}` : 'Grossissements à renseigner';
+  return `<div class="pad" style="padding:12px 16px 0"><button class="card link" data-act="reticle">${svg(ICON.tir)}
+    <span class="grow" style="display:flex;flex-direction:column;gap:2px"><span class="sub" style="font-size:12px">Réticule · tenir la correction</span><span class="mono" style="font-size:15px;font-weight:500">${txt}</span></span>${chev}</button></div>`;
 }
 
 // ------------------------------------------------------------------ écran Cibles
@@ -153,17 +170,24 @@ function tableDists() {
   for (let d = from; d <= to + 1e-9 && out.length < 60; d += step) out.push(Math.round(d * 100) / 100);
   return out;
 }
-function viewTableau() {
-  const K = kit(), cols = S.table.cols.filter((c) => COLS[c]);
+// Lignes du tableau : calcul à chaque distance, nom de la cible (ou « Zéro ») quand il y en a une.
+function tableRows(K) {
   const names = {};
   spot().targets.forEach((t) => { names[t.dist] = t.name; });
   names[K.p.zeroDist] = 'Zéro';
-  const rows = tableDists().map((dist) => {
-    const s = K.shot(dist), r = { dist, s };
-    if (s.ok) { r.e = conv(s.elev, s.elevCm, K.click); r.w = conv(s.wind, s.windCm, K.click); }
+  return tableDists().map((dist) => {
+    const s = K.shot(dist), r = { dist, s, ok: !!s.ok, name: names[dist] || '' };
+    if (s.ok) {
+      r.e = conv(s.elev, s.elevCm, K.click); r.w = conv(s.wind, s.windCm, K.click);
+      Object.assign(r, { v: s.v, energy: s.energy, t: s.t, mach: s.mach });
+    }
     return r;
   });
-  const cells = rows.map((r) => `<tr${names[r.dist] ? ' class="hl"' : ''}><th scope="row" class="l mono"><span style="font-weight:600">${r.dist}</span>${names[r.dist] ? `<small>${esc(names[r.dist])}</small>` : ''}</th>
+}
+function viewTableau() {
+  const K = kit(), cols = S.table.cols.filter((c) => COLS[c]);
+  const rows = tableRows(K);
+  const cells = rows.map((r) => `<tr${r.name ? ' class="hl"' : ''}><th scope="row" class="l mono"><span style="font-weight:600">${r.dist}</span>${r.name ? `<small>${esc(r.name)}</small>` : ''}</th>
       ${cols.map((c) => `<td class="r mono"${COLS[c].color ? ` style="color:${COLS[c].color};font-weight:600"` : ''}>${r.s.ok ? COLS[c].get(r) : '—'}</td>`).join('')}</tr>`).join('');
   const w = S.weather;
   return `<div style="padding:16px 16px 0;display:flex;flex-direction:column;gap:4px"><h1>Tableau de tir</h1>
@@ -174,21 +198,40 @@ function viewTableau() {
   <thead><tr><th scope="col" class="l" style="width:22%">DIST.<br>m</th>${cols.map((c) => `<th scope="col" class="r"${COLS[c].color ? ` style="color:${COLS[c].color}"` : ''}>${COLS[c].h}<br>${COLS[c].unit()}</th>`).join('')}</tr></thead>
   <tbody>${cells}</tbody></table></div>
   <p class="sub" style="margin:10px 2px 0;line-height:1.4">Haut : + monter, − descendre. Dérive : + à droite, − à gauche.</p></div>
-<div style="display:flex;gap:8px;padding:14px 16px 0"><button class="btn" data-act="cols" style="flex:1">Colonnes</button></div>`;
+<div style="display:flex;gap:8px;padding:14px 16px 0"><button class="btn" data-act="cols" style="flex:1">Colonnes</button><button class="btn" data-act="exportSheet" style="flex:1">Exporter</button></div>`;
 }
 
 // ------------------------------------------------------------------ écran Météo
 function viewMeteo() {
-  const w = S.weather, a = B.atmosphere(w);
-  const inp = (label, path, val, unit) => `<label><span>${label}</span><span class="fi"><input data-bind="${path}" inputmode="decimal" autocomplete="off" value="${val}" aria-label="${label}"><i>${unit}</i></span></label>`;
+  const w = S.weather, a = B.atmosphere(w), gps = w.src === 'gps', m = w.model || {}, pos = w.pos;
+  // l'unité est dans l'étiquette : la colonne (≈ 100 px) doit pouvoir afficher « 1008.5 »
+  const inp = (label, path, val, unit) => `<label><span>${label} (${unit})</span><span class="fi"><input data-bind="${path}" inputmode="decimal" autocomplete="off" value="${val}" aria-label="${label}"></span></label>`;
+  const ro = (label, val, unit) => `<div><span>${label} (${unit})</span><span class="fi ro"><b class="mono">${val}</b></span></div>`;
+  const opt = (v, on, title, sub) => `<button class="opt" role="radio" aria-checked="${on}" data-act="src" data-v="${v}"><span class="rd" aria-hidden="true"></span><span class="grow"><b style="font-size:17px">${title}</b><br><span class="sub">${sub}</span></span></button>`;
+  const dens = `<div class="mono sub" style="display:flex;gap:16px"><span>densité ${a.rho.toFixed(4)} kg/m³</span><span>son ${a.c.toFixed(1)} m/s</span></div>`;
+
+  let here;
+  if (gps) {
+    const wind = m.windSpeed != null ? `<div class="sub" style="display:flex;flex-direction:column;gap:8px;line-height:1.4">
+      <span>Vent du modèle à 10 m : <b class="mono" style="color:var(--tx)">${fx(m.windSpeed, 1)} m/s</b> venant de ${m.windDir}° (${W.compassName(m.windDir)}). Indicatif : maille de plusieurs km, à remplacer par une mesure sur place.</span>
+      <label class="fld"><span class="fl">Cap de tir (° depuis le nord : 0 = nord, 90 = est)</span><span class="fi"><input data-bind="azimuth" inputmode="decimal" autocomplete="off" value="${S.azimuth ?? ''}" aria-label="Cap de tir"><i>°</i></span></label>
+      <button class="btn" data-act="wxWind" style="width:100%"${S.azimuth == null ? ' disabled' : ''}>Appliquer au vent</button></div>` : '';
+    here = `<div class="vals">${ro('Température', fx(w.T, 1), '°C')}${ro('Pression', fx(w.P, 1), 'hPa')}${ro('Humidité', fx(w.RH, 0), '%')}</div>
+      <p class="sub" style="margin:0;line-height:1.4">Relevé du modèle${m.time ? ' de ' + esc(m.time.slice(11, 16)) : ''} · reçu ${ago(w.at)}${m.elev != null ? ` · altitude du modèle ${m.elev} m` : ''}${pos ? ` · position ${fx(pos.lat, 2)}, ${fx(pos.lon, 2)}${pos.acc > 0 ? ` (± ${pos.acc} m)` : ''}` : ''}.
+      Pression de station du modèle, pas ramenée au niveau de la mer. Un baromètre sur place reste plus fiable.</p>${dens}${wind}`;
+  } else {
+    here = `<p class="sub" style="margin:0;line-height:1.4">Demande la position de l'appareil, puis envoie ses coordonnées arrondies (≈ 1 km) à Open-Meteo. Rien d'autre n'est envoyé.</p>`;
+  }
+  const status = `${wx.busy ? '<p class="sub st" role="status">Localisation et récupération en cours…</p>' : ''}${wx.err ? `<p class="err" role="alert" style="margin:0">${esc(wx.err)}</p>` : ''}${wx.note ? `<p class="sub st" role="status">${esc(wx.note)}</p>` : ''}`;
+
   return `<div class="head" style="flex-direction:column;align-items:flex-start;gap:4px"><h1>Météo</h1><span class="sub">D'où viennent les conditions utilisées pour le calcul</span></div>
-<div class="stack">
-  <div class="src off"><div class="opt"><input type="radio" disabled aria-label="Ma position"><span class="grow"><b style="font-size:17px">Ma position</b><br><span class="sub">Modèle météo en ligne</span></span><span class="badge">ÉTAPE 2</span></div></div>
+<div class="stack" role="radiogroup" aria-label="Source de la météo">
+  <div class="src${gps ? ' on' : ''}">${opt('gps', gps, 'Ma position', 'Modèle météo en ligne (Open-Meteo)')}${here}${status}
+    ${gps ? `<button class="btn" data-act="wxRefresh"${wx.busy ? ' disabled' : ''}>${wx.busy ? 'Actualisation…' : 'Actualiser'}</button>` : ''}</div>
   <div class="src off"><div class="opt"><input type="radio" disabled aria-label="Kestrel"><span class="grow"><b style="font-size:17px">Kestrel (Bluetooth)</b><br><span class="sub">Chrome sur Android uniquement</span></span><span class="badge">ÉTAPE 3</span></div></div>
-  <div class="src on"><div class="opt"><input type="radio" checked aria-label="Saisie manuelle"><span class="grow"><b style="font-size:17px">Saisie manuelle</b><br><span class="sub">Température, pression, humidité · modifié ${ago(w.at)}</span></span></div>
-    <div class="vals">${inp('Température', 'weather.T', w.T, '°C')}${inp('Pression', 'weather.P', w.P, 'hPa')}${inp('Humidité', 'weather.RH', w.RH, '%')}</div>
-    <p class="sub" style="margin:0;line-height:1.4">Pression de station (celle d'un baromètre ou d'un Kestrel), pas ramenée au niveau de la mer. Le vent se règle depuis l'écran Tir ou Cibles.</p>
-    <div class="mono sub" style="display:flex;gap:16px"><span>densité ${a.rho.toFixed(4)} kg/m³</span><span>son ${a.c.toFixed(1)} m/s</span></div></div>
+  <div class="src${gps ? '' : ' on'}">${opt('manual', !gps, 'Saisie manuelle', gps ? 'Reprend les valeurs ci-dessus pour les modifier' : `Température, pression, humidité · modifié ${ago(w.at)}`)}
+    ${gps ? '' : `<div class="vals">${inp('Température', 'weather.T', w.T, '°C')}${inp('Pression', 'weather.P', w.P, 'hPa')}${inp('Humidité', 'weather.RH', w.RH, '%')}</div>
+    <p class="sub" style="margin:0;line-height:1.4">Pression de station (celle d'un baromètre ou d'un Kestrel), pas ramenée au niveau de la mer. Le vent se règle depuis l'écran Tir ou Cibles.</p>${dens}`}</div>
 </div>`;
 }
 
@@ -214,10 +257,14 @@ function viewPlus() {
     <label class="fld"><span class="fl">Distances rapides (m), séparées par des virgules</span><span class="fi"><input data-bind="presets" inputmode="text" autocomplete="off" value="${S.presets.join(', ')}"></span></label>
     <label class="chk"><span>Garder l'écran allumé</span><input type="checkbox" data-bind="wake"${S.wake ? ' checked' : ''}></label>
   </div>
+  <div class="grp">DONNÉES</div>
+  <button class="card link" data-act="backup"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Sauvegarde et restauration</b><span class="sub">Profils, cibles et réglages dans un fichier JSON</span></span>${chev}</button>
   <div class="grp">À PROPOS</div>
   <div class="card sub" style="line-height:1.5">
-    <b style="color:var(--tx)">Balistique v1.0 · étape 1</b><br>
+    <b style="color:var(--tx)">Balistique v1.1 · étape 2</b><br>
     Moteur : traînée G1/G7, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre. Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
+    Météo par position, export (PNG, CSV, sauvegarde) et réticule générique.<br>
+    Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies.<br>
     Pas encore inclus : Coriolis, dérive gyroscopique, multi-BC (étape 3). Vérifie toujours les corrections au tir réel.
   </div>
 </div>`;
@@ -342,6 +389,161 @@ function colsSheet() {
   });
 }
 
+// ------------------------------------------------------------------ météo par position
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new W.WeatherError("La localisation n'est pas disponible sur cet appareil."));
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }),
+      (e) => reject(new W.WeatherError(e.code === 1 ? 'Localisation refusée. Autorise la position pour ce site dans les réglages de Chrome, ou saisis les valeurs à la main.'
+        : e.code === 3 ? 'Position trop longue à obtenir : réessaie en extérieur, ou saisis les valeurs à la main.' : 'Position introuvable.')),
+      { enableHighAccuracy: false, timeout: 15000, maximumAge: 300000 });
+  });
+}
+// Les valeurs ne passent en « Ma position » qu'après un succès : un échec garde la source et les valeurs d'avant.
+async function refreshWx() {
+  if (wx.busy) return;
+  wx.busy = true; wx.err = ''; wx.note = ''; render();
+  try {
+    const pos = await getPosition(), r = await W.fetchWeather(pos.lat, pos.lon);
+    Object.assign(S.weather, {
+      T: r.T, P: r.P, RH: r.RH, at: Date.now(), src: 'gps',
+      pos: { lat: W.round2(pos.lat), lon: W.round2(pos.lon), acc: Math.round(pos.acc) },
+      model: { time: r.time, elev: r.elev, windSpeed: r.windSpeed, windDir: r.windDir }
+    });
+  } catch (e) { wx.err = e instanceof W.WeatherError ? e.message : 'Actualisation impossible.'; }
+  wx.busy = false; persist(); render();
+}
+// À l'ouverture ou au retour dans l'application : mise à jour discrète si « Ma position » est la source, que les données
+// ont plus de 30 min et que la position est déjà autorisée (jamais de demande d'autorisation par surprise).
+async function autoWx() {
+  const w = S.weather;
+  if (w.src !== 'gps' || wx.busy || Date.now() - w.at < 30 * 60000 || !navigator.permissions) return;
+  try { if ((await navigator.permissions.query({ name: 'geolocation' })).state !== 'granted') return; } catch { return; }
+  refreshWx();
+}
+
+// ------------------------------------------------------------------ réticule
+function reticleSheet() {
+  const K = kit(), p = K.p, r0 = reticleOf(p), D = S.dist, sh = K.shot(D), sfp = p.focal === 'SFP';
+  const sel = (name, label, opts, cur) => `<label class="fld"><span class="fl">${label}</span><span class="fi"><select name="${name}">${opts.map(([v, l]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${l}</option>`).join('')}</select></span></label>`;
+  sheet({
+    title: 'Réticule',
+    body: `<div class="ret" id="ret"></div><p class="sub" id="retTxt" style="margin:0;line-height:1.4" role="status"></p>
+      <div class="two">${sel('style', 'Dessin', RET.STYLES, r0.style)}${sel('unit', 'Graduations', RET.UNITS, r0.unit)}</div>
+      ${sfp ? `<div class="two">${fld('Grossissement actuel', 'mag', r0.mag ?? '', { unit: '×' })}${fld('Réticule juste à', 'magRef', r0.magRef ?? '', { unit: '×' })}</div>
+        <p class="sub" style="margin:0;line-height:1.4">Plan focal arrière (SFP) : le réticule n'est juste qu'au grossissement d'étalonnage (souvent le maximum de la lunette). À un autre grossissement ses graduations valent plus ou moins, d'où les deux valeurs.</p>`
+        : `<p class="sub" style="margin:0;line-height:1.4">Plan focal avant (FFP) : les graduations sont justes à tous les grossissements. Dessin générique, à régler sur la graduation de ta lunette (mrad ou MOA).</p>`}`,
+    onSubmit: (fd) => {
+      const style = String(fd.get('style')), unit = String(fd.get('unit'));
+      const r = { style: RET.STYLES.some((x) => x[0] === style) ? style : 'ticks', unit: unit === 'moa' ? 'moa' : 'mrad', mag: null, magRef: null };
+      if (sfp) {
+        const mag = num(fd.get('mag')), ref = num(fd.get('magRef'));
+        if (!inRange(mag, 1, 100) || !inRange(ref, 1, 100)) return 'Grossissements : valeurs attendues entre 1 et 100.';
+        r.mag = mag; r.magRef = ref;
+      }
+      p.reticle = r;                                    // nouvel objet : les profils copiés ne partagent pas leurs réglages
+    },
+    onOpen: (form) => {
+      const draw = () => {
+        const fd = new FormData(form), unit = String(fd.get('unit')), style = String(fd.get('style'));
+        const scale = RET.scaleFor(p.focal, num(fd.get('mag')), num(fd.get('magRef')));
+        let hold = null, txt;
+        if (!sh.ok) txt = `Calcul impossible à ${D} m.`;
+        else if (scale !== scale) txt = 'Renseigne les deux grossissements pour placer la cible.';
+        else { hold = RET.holdPoint({ elevMrad: sh.elev, windMrad: sh.wind, unit, scale }); txt = `À ${D} m, pose la cible sur le repère cerclé : ${RET.describeHold(hold, unit)}.`; }
+        form.querySelector('#ret').innerHTML = RET.svg({ style, unit, hold });
+        form.querySelector('#retTxt').textContent = txt;
+      };
+      form.addEventListener('input', draw); form.addEventListener('change', draw); draw();
+    }
+  });
+}
+
+// ------------------------------------------------------------------ export
+const dateFr = () => new Date().toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
+function conditionsLine(K) {
+  const w = S.weather, v = S.wind;
+  return `${fx(w.T, 1)} °C · ${fx(w.P, 0)} hPa · ${fx(w.RH, 0)} % · vent ${fx(v.speed, 1)} m/s${v.speed ? ' ' + v.dir + '°' : ''}${S.site ? ' · site ' + fx(S.site, 1) + '°' : ''}`;
+}
+function tableCard(K) {
+  const cols = S.table.cols.filter((c) => COLS[c]), clickU = K.p.clickUnit === 'moa' ? 'MOA' : 'mrad';
+  return {
+    title: 'Tableau de tir',
+    lines: [`${K.p.name} · ${K.p.ammo}`, conditionsLine(K), `Zéro ${K.p.zeroDist} m · 1 clic = ${K.p.clickVal} ${clickU}`],
+    cols: cols.map((c) => ({ h: COLS[c].h, unit: COLS[c].unit(), bold: !!COLS[c].color })),
+    rows: tableRows(K).map((r) => ({ dist: r.dist, name: r.name, cells: cols.map((c) => (r.ok ? COLS[c].get(r) : '—')) })),
+    foot: ['Haut : + monter, − descendre. Dérive : + à droite, − à gauche.',
+      `Balistique · ${dateFr()}${K.p.sightOk ? '' : ' · hauteur de lunette non confirmée'} · à vérifier au tir réel`]
+  };
+}
+const shareBtns = (act, extra) => `${X.canShareFiles() ? `<button type="button" class="btn grow" data-act="${act}" ${extra} data-how="share">Partager</button>` : ''}<button type="button" class="btn grow" data-act="${act}" ${extra} data-how="download">Télécharger</button>`;
+
+function exportSheet() {
+  const row = (kind, title, hint) => `<div class="card" style="display:flex;flex-direction:column;gap:10px"><div><b>${title}</b><br><span class="sub">${hint}</span></div><div class="row" style="gap:8px">${shareBtns('doExport', `data-kind="${kind}"`)}</div></div>`;
+  sheet({
+    title: 'Exporter le tableau',
+    body: row('png', 'Image (PNG)', "Fond blanc, à imprimer ou à coller sur la crosse. Reprend les colonnes, l'unité et les conditions affichées.") +
+      row('csv', 'Tableur (CSV)', 'Toutes les colonnes et toutes les unités, pour Excel ou Sheets (séparateur « ; », virgule décimale).') +
+      '<p class="sub" id="exst" role="status" style="margin:0;line-height:1.4"></p>'
+  });
+}
+const tell = (id, txt) => { const el = $sheet.querySelector(id); if (el) el.textContent = txt; };
+async function doExport(d) {
+  const K = kit();
+  try {
+    let blob, name;
+    const base = `tableau-${X.slug(K.p.name)}-${X.stamp()}`;
+    if (d.kind === 'png') { blob = await X.png(tableCard(K)); name = `${base}.png`; }
+    else {
+      const meta = [`Balistique — ${K.p.name} — ${K.p.ammo}`, `${conditionsLine(K)} · zéro ${K.p.zeroDist} m`];
+      blob = new Blob([X.csv(meta, tableRows(K))], { type: 'text/csv;charset=utf-8' }); name = `${base}.csv`;
+    }
+    const res = await X.deliver(blob, name, d.how);
+    tell('#exst', res === 'annulé' ? '' : `${name} : ${res}.`);
+  } catch (e) { tell('#exst', "Export impossible : " + (e && e.message ? e.message : 'erreur inconnue') + '.'); }
+}
+
+// Sauvegarde / restauration de toutes les données (profils, cibles, réglages). La position GPS n'y est pas.
+function replaceState(next) {
+  for (const k of Object.keys(S)) delete S[k];
+  Object.assign(S, next); zc = { key: '', val: null }; wake();
+}
+function backupSheet() {
+  let incoming = null;
+  sheet({
+    title: 'Sauvegarde',
+    body: `<p class="sub" style="margin:0;line-height:1.4">Tes profils, cibles et réglages ne sont que dans ce navigateur : sauvegarde-les avant de changer de téléphone ou d'effacer les données de Chrome. La position GPS n'est pas incluse.</p>
+      <div class="row" style="gap:8px">${shareBtns('doBackup', '')}</div>
+      <p class="sub" id="bkst" role="status" style="margin:0"></p>
+      <div class="grp">RESTAURER</div>
+      <label class="fld"><span class="fl">Fichier de sauvegarde (.json)</span><span class="fi"><input type="file" name="file" accept="application/json,.json" style="font-size:14px;font-family:inherit"></span></label>
+      <p class="sub" id="rst" style="margin:0;line-height:1.4" role="status"></p>`,
+    submit: 'Remplacer mes données',
+    onSubmit: () => { if (!incoming) return "Choisis d'abord un fichier de sauvegarde valide."; replaceState(incoming); },
+    onOpen: (form) => {
+      form.elements.file.addEventListener('change', async () => {
+        const f = form.elements.file.files[0], err = form.querySelector('.err'); incoming = null; err.textContent = ''; tell('#rst', '');
+        if (!f) return;
+        try {
+          if (f.size > 2e6) throw new Error('Fichier trop volumineux pour une sauvegarde.');
+          let raw; try { raw = JSON.parse(await f.text()); } catch { throw new Error('Fichier illisible (JSON invalide).'); }
+          incoming = sanitize(raw);
+          const n = incoming.folders.reduce((a, x) => a + x.spots.reduce((b, y) => b + y.targets.length, 0), 0);
+          tell('#rst', `Sauvegarde valide : ${incoming.profiles.length} profil(s), ${incoming.folders.length} dossier(s), ${n} cible(s). « Remplacer mes données » efface les données actuelles.`);
+        } catch (e) { err.textContent = e.message; }
+      });
+    }
+  });
+}
+async function doBackup(d) {
+  try {
+    const blob = new Blob([JSON.stringify(exportData(S), null, 1)], { type: 'application/json' });
+    const name = `balistique-sauvegarde-${X.stamp()}.json`, res = await X.deliver(blob, name, d.how);
+    tell('#bkst', res === 'annulé' ? '' : `${name} : ${res}.`);
+  } catch (e) { tell('#bkst', 'Sauvegarde impossible : ' + (e && e.message ? e.message : 'erreur inconnue') + '.'); }
+}
+
 function pickSheet(kind) {
   const isF = kind === 'folder', items = isF ? S.folders : folder().spots, cur = isF ? S.folderId : S.spotId;
   const curItem = items.find((i) => i.id === cur) || items[0];
@@ -401,6 +603,18 @@ const A = {
   dist: (d) => { S.dist = Math.min(2000, Math.max(5, S.dist + Number(d.d))); },
   setDist: (d) => { S.dist = Number(d.v); },
   distEdit: distSheet, wind: windSheet, site: siteSheet, range: rangeSheet, cols: colsSheet,
+  reticle: reticleSheet, exportSheet, doExport, backup: backupSheet, doBackup,
+  src: (d) => {
+    if (d.v === 'manual') { S.weather.src = 'manual'; wx.err = ''; wx.note = ''; }
+    else if (S.weather.src !== 'gps') refreshWx();
+  },
+  wxRefresh: () => { refreshWx(); },
+  wxWind: () => {                                       // vent du modèle → repère du calculateur, avec le cap de tir
+    const m = S.weather.model;
+    if (!m || m.windSpeed == null || S.azimuth == null) return;
+    S.wind = { speed: m.windSpeed, dir: W.relWind(m.windDir, S.azimuth) };
+    wx.note = `Vent réglé : ${fx(S.wind.speed, 1)} m/s, ${S.wind.dir}° (cap de tir ${S.azimuth}°).`;
+  },
   theme: (d) => { S.theme = d.v; },
   activate: (d) => { S.activeId = d.id; },
   editProfile: (d) => profileSheet(d.id),
@@ -473,9 +687,12 @@ document.addEventListener('change', (ev) => {
   else if (path === 'presets') {
     const list = el.value.split(/[;,\s]+/).map(num).filter((x) => inRange(x, 1, 2000)).slice(0, 6);
     if (list.length) S.presets = list;
+  } else if (path === 'azimuth') {
+    const v = num(el.value);
+    S.azimuth = inRange(v, 0, 360) ? ((Math.round(v) % 360) + 360) % 360 : null;
   } else {
     const [o, k] = path.split('.'), v = num(el.value), lim = { T: [-50, 60], P: [300, 1100], RH: [0, 100] }[k];
-    if (inRange(v, lim[0], lim[1])) { S[o][k] = v; S[o].at = Date.now(); }
+    if (inRange(v, lim[0], lim[1])) { S[o][k] = v; S[o].at = Date.now(); S[o].src = 'manual'; }
   }
   persist(); render();
 });
@@ -489,10 +706,11 @@ async function wake() {
     } else if (!S.wake && lock) { await lock.release(); lock = null; }
   } catch { lock = null; }
 }
-document.addEventListener('visibilitychange', wake);
+document.addEventListener('visibilitychange', () => { wake(); if (document.visibilityState === 'visible') autoWx(); });
 
 render();
 wake();
+autoWx();
 setInterval(() => { if (!document.hidden && !$sheet.open && (tab === 'tir' || tab === 'meteo')) render(); }, 60000);   // « il y a X min »
 navigator.storage?.persist?.().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
