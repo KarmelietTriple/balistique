@@ -44,7 +44,9 @@ export function load() {
 export function save(state) { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* stockage plein ou bloqué */ } }
 
 // ---------------------------------------------------------------- sauvegarde / restauration
-export const THEMES = ['dark', 'red', 'eink'];
+// Thèmes → couleur de la barre du navigateur (= leur --bg dans css/app.css, vérifié par test/modules.mjs).
+export const THEME_META = { dark: '#06080A', red: '#000000', eink: '#FFFFFF', kaki: '#2F3622', ambre: '#000000', sable: '#E3D6B4', marine: '#0A1630' };
+export const THEMES = Object.keys(THEME_META);
 export const UNIT_KEYS = ['clicks', 'mrad', 'moa', 'cm'];
 
 // Fichier de sauvegarde. La position GPS n'en fait pas partie : un fichier qu'on envoie ne doit pas dire où on tire.
