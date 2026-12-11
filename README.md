@@ -10,9 +10,46 @@ build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne 
 | 1 | Moteur G1/G7 validé sur les références Strelok ; écrans Tir, Cibles, Tableau ; profils ; vent ; angle de site ; thèmes sombre / rouge / e-ink | **faite** |
 | 2 | Météo par position, export, réticule générique | à faire |
 | 3 | Bluetooth (Kestrel), Coriolis, dérive gyroscopique, multi-BC / courbe de traînée perso | à faire |
+| 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer, après l'étape 2 |
 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
 conditions du zéro distinctes des conditions de tir, facteur de stabilité de Miller.
+
+## Étape 4 (à cadrer) — onglet « Terrain » : croquis du champ de tir depuis une photo
+
+But : photographier les cibles depuis le poste de tir et obtenir un croquis simplifié (vue de dessus + profil en
+hauteur) avec la position, la distance et le dénivelé de chaque cible.
+
+**Principe retenu : semi-manuel, aidé par les capteurs du téléphone** (pas d'analyse d'image automatique).
+
+1. « Nouveau relevé » : appareil photo dans l'application (`getUserMedia`, caméra arrière, viseur central). Au
+   déclenchement on enregistre la position GPS (avec sa précision), le cap (`deviceorientationabsolute`),
+   le tangage et le roulis. Repli : `<input type=file capture>` + cap saisi à la main.
+2. Sur la photo, on touche chaque cible (choisie dans la liste de l'écran Cibles). Pixel → direction par rotation 3D
+   avec le champ de vision horizontal (défaut ≈ 66°, réglable, à étalonner une fois), le tangage et le roulis :
+   on obtient l'azimut et l'angle de site de chaque cible.
+3. La distance de chaque cible vient de la liste Cibles (télémètre), pas de la photo. Position = distance × direction :
+   distance horizontale D·cos(site), dénivelé D·sin(site).
+4. Sorties : vue de dessus (tireur en bas, arcs de distance, nord magnétique), profil (distance en abscisse, hauteur
+   relative en ordonnée, échelle verticale exagérée et indiquée), photo annotée (nom, distance, dénivelé).
+   Export PNG par le mécanisme de l'étape 2.
+5. Liens avec le calculateur : un relevé est rattaché à un Emplacement / Dossier de l'écran Cibles ; l'angle de site
+   d'une cible peut alimenter son calcul (case « utiliser l'angle du croquis », désactivée par défaut).
+
+Limites à annoncer :
+* Pas de détection automatique des cibles ni de distance déduite de la photo seule. Une aide par IA (API Claude)
+  pourrait proposer les cibles, mais elle exige internet et une clé API payante, et reste approximative : option ultérieure.
+* Précision : les angles entre cibles d'une même photo sont bons (pixels, quelques % selon l'étalonnage du champ de vision) ;
+  le cap absolu l'est moins (± 5 à 10°, perturbé par l'acier, l'arme, un véhicule) ; l'angle de site est à ± 1°.
+  Suffisant pour un croquis, pas pour remplacer la mesure d'angle de site faite pour tirer.
+* « Topographie » = hauteurs des cibles et pieds de cible. Pas de fond de carte hors-ligne, et les modèles d'altitude
+  publics (30 à 90 m de résolution) sont trop grossiers pour des tirs de 50 à 300 m.
+* Photos dans IndexedDB (réduites à ~1600 px), pas dans localStorage.
+* La barre d'onglets passe à 6 onglets (≈ 56 px chacun) : vérifier la lisibilité sur petit écran.
+
+Tests prévus : module pur `js/terrain.js` (sans DOM) testé comme le moteur (relevé synthétique de cibles aux
+positions connues → positions retrouvées à ± 2 %), et capteurs simulés avec Playwright (géolocalisation, orientation,
+caméra factice). Le matériel réel (caméra, boussole) ne se teste que sur le téléphone.
 
 ## Mettre en ligne et installer sur le téléphone
 
