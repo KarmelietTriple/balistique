@@ -1,0 +1,11 @@
+{
+  "name": "balistique",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Calculateur balistique personnel (PWA). Aucune dépendance, aucune étape de build.",
+  "scripts": {
+    "test": "node test/validate.mjs",
+    "start": "python3 -m http.server 8080"
+  }
+}

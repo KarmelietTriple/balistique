@@ -1,0 +1,498 @@
+// Interface : 5 onglets (Tir, Cibles, Tableau, Météo, Plus) + feuilles de saisie.
+import * as B from './ballistics.js';
+import { load, save, uid, esc, num, czProfile, toEngine } from './store.js';
+
+const S = load();
+const $app = document.getElementById('app');
+const $sheet = document.getElementById('sheet');
+let tab = 'tir';
+const persist = () => save(S);
+
+// ------------------------------------------------------------------ calcul
+const prof = () => S.profiles.find((p) => p.id === S.activeId) || S.profiles[0];
+const folder = () => S.folders.find((f) => f.id === S.folderId) || S.folders[0];
+const spot = () => folder().spots.find((s) => s.id === S.spotId) || folder().spots[0];
+let zc = { key: '', val: null };
+// Contexte de calcul : profil actif, zéro (mis en cache) et conditions actuelles.
+function kit() {
+  const p = prof(), e = toEngine(p), key = JSON.stringify(e);
+  if (zc.key !== key) zc = { key, val: B.makeZero(e) };
+  const w = S.weather;
+  const cond = { atm: { T: w.T, P: w.P, RH: w.RH }, wind: S.wind, eps: S.site * Math.PI / 180 };
+  return { p, e, zero: zc.val, cond, click: e.click, shot: (D) => (zc.val.theta === zc.val.theta ? B.shot(e, zc.val, cond, D) : { ok: false }) };
+}
+
+// ------------------------------------------------------------------ formats
+const UNITS = ['clicks', 'mrad', 'moa', 'cm'];
+const UL = { clicks: 'clics', mrad: 'mrad', moa: 'MOA', cm: 'cm' };
+const UT = { clicks: 'Clics', mrad: 'mrad', moa: 'MOA', cm: 'cm' };
+const DEC = { big: { clicks: 0, mrad: 2, moa: 1, cm: 1 }, cell: { clicks: 1, mrad: 2, moa: 1, cm: 1 }, sub: { clicks: 0, mrad: 1, moa: 1, cm: 0 } };
+const fx = (x, n = 1) => { let s = x.toFixed(n); if (/^-0(\.0*)?$/.test(s)) s = s.slice(1); return s.replace('-', '−'); };
+const fmtU = (v, u, mode) => { const n = DEC[mode][u]; return Math.abs(v) < 0.5 * 10 ** -n ? '0' : fx(v, n); };
+const conv = (mrad, cm, click) => ({ clicks: B.mradToClicks(mrad, click), mrad, moa: B.mradToMoa(mrad), cm });
+const valSize = (s) => (s.length <= 2 ? 80 : s.length === 3 ? 64 : s.length === 4 ? 52 : s.length === 5 ? 42 : 36);
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : `il y a ${Math.floor(m / 60)} h`; };
+
+const ICON = {
+  tir: 'M12 3v4M12 17v4M3 12h4M17 12h4M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0',
+  cibles: 'M5 7h14M5 12h14M5 17h9',
+  tableau: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',
+  meteo: 'M7 18h10a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.2 9.6 4.2 4.2 0 0 0 7 18z',
+  plus: 'M5 12h.01M12 12h.01M19 12h.01'
+};
+const TABS = [['tir', 'Tir'], ['cibles', 'Cibles'], ['tableau', 'Tableau'], ['meteo', 'Météo'], ['plus', 'Plus']];
+const svg = (d, s = 22, sw = 2) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+const chev = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+const compass = (speed, dir, size = 64) => `<svg width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="29" stroke="var(--bd3)" stroke-width="2"/><path d="M32 3v7" stroke="var(--mu)" stroke-width="2.4" stroke-linecap="round"/><g transform="rotate(${dir} 32 32)" opacity="${speed ? 1 : 0.4}"><path d="M32 16v24M25 33l7 8 7-8" stroke="var(--sd)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g></svg>`;
+
+const unitSeg = () => `<div class="seg" role="group" aria-label="Unité des corrections">${UNITS.map((u) => `<button data-act="unit" data-v="${u}" aria-pressed="${S.unit === u}">${UT[u]}</button>`).join('')}</div>`;
+const nav = () => `<nav aria-label="Navigation">${TABS.map(([k, l]) => `<button data-act="tab" data-v="${k}"${tab === k ? ' aria-current="page"' : ''}>${svg(ICON[k])}${l}</button>`).join('')}</nav>`;
+
+// ------------------------------------------------------------------ écran Tir
+function viewTir() {
+  const K = kit(), D = S.dist, s = K.shot(D), w = S.weather, u = S.unit;
+  const mins = (Date.now() - w.at) / 60000;
+  const head = `
+<div style="display:flex;align-items:center;gap:8px;padding:16px 16px 8px">
+  <div class="grow" style="display:flex;flex-direction:column">
+    <button class="who" data-act="tab" data-v="plus"><b>${esc(K.p.name)}</b><span class="sub">${esc(K.p.ammo)} · zéro ${K.p.zeroDist} m</span></button>
+    ${K.p.sightOk ? '' : `<button class="who" data-act="editProfile" data-id="${K.p.id}" style="min-height:32px;color:var(--warn);font-size:12px;flex-direction:row;align-items:center;gap:6px;justify-content:flex-start">${svg('M12 4l9 16H3zM12 10v4M12 17.5v.01', 14, 2.2)}Hauteur de lunette (${fx(K.p.sightCm, 2)} cm) à confirmer</button>`}
+  </div>
+  <button class="sq" data-act="tab" data-v="plus" aria-label="Réglages">${svg('M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5')}</button>
+</div>
+<div class="pad"><button class="card link" data-act="tab" data-v="meteo">
+  <span class="grow" style="display:flex;flex-direction:column;gap:3px"><span class="mono" style="font-size:17px;font-weight:500">${fx(w.T, w.T % 1 ? 1 : 0)} °C · ${fx(w.P, 0)} hPa · ${fx(w.RH, 0)} %</span>
+  <span class="sub" style="display:flex;align-items:center;gap:6px"><span class="dot" style="background:${mins > 60 ? 'var(--warn)' : 'var(--ok)'}"></span>Saisie manuelle · ${ago(w.at)}</span></span>${chev}</button></div>
+<div style="display:flex;align-items:center;justify-content:space-between;padding:18px 16px 8px">
+  <span class="sub" style="font-size:14px">Correction à <b style="color:var(--tx);font-weight:600">${D} m</b></span>${unitSeg()}</div>`;
+
+  let cards;
+  if (!s.ok) {
+    cards = `<div class="warnbox">Calcul impossible pour ${D} m avec ce profil (la balle n'atteint pas la cible ou le zéro n'a pas de solution). Vérifie le profil dans Plus.</div>`;
+  } else {
+    const e = conv(s.elev, s.elevCm, K.click), d = conv(s.wind, s.windCm, K.click);
+    const card = (color, icon, label, c, dirTxt) => {
+      const main = fmtU(Math.abs(c[u]), u, 'big');
+      const sub = UNITS.filter((x) => x !== u).slice(0, 2).map((x) => `${fmtU(Math.abs(c[x]), x, 'sub')} ${UL[x]}`).join(' · ');
+      return `<div class="card big"><span class="lab" style="color:${color}">${svg(icon, 16, 2.6)}${label}</span>
+        <span class="val mono" style="font-size:${valSize(main)}px;color:${color}">${main}</span>
+        <span class="un">${UL[u]}${main === '0' ? '' : dirTxt}</span><span class="alt mono">${sub}</span></div>`;
+    };
+    const up = s.elev >= 0 || fmtU(e[u], u, 'big') === '0';
+    cards = `<div style="display:flex;gap:12px;padding:0 16px">
+      ${card('var(--up)', up ? 'M12 19V5M6 11l6-6 6 6' : 'M12 5v14M6 13l6 6 6-6', up ? 'HAUT' : 'BAS', e, '')}
+      ${card('var(--sd)', 'M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4', 'DÉRIVE', d, s.wind > 0 ? ' à droite' : ' à gauche')}</div>
+      <div class="details"><div><span>Vitesse</span><b class="mono">${Math.round(s.v)} m/s</b></div><div><span>Énergie</span><b class="mono">${Math.round(s.energy)} J</b></div><div><span>Vol</span><b class="mono">${s.t.toFixed(3)} s</b></div></div>`;
+  }
+  const dist = `<div class="card" style="margin:16px 16px 0;display:flex;flex-direction:column;gap:12px">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+    <button class="step" data-act="dist" data-d="-5" aria-label="Moins 5 mètres">−</button>
+    <button class="dist" data-act="distEdit" aria-label="Saisir la distance"><span class="sub">Distance</span><b class="mono">${D}<span class="mu" style="font-size:18px;margin-left:4px">m</span></b></button>
+    <button class="step" data-act="dist" data-d="5" aria-label="Plus 5 mètres">+</button></div>
+  <div class="chips">${S.presets.map((m) => `<button class="mono" data-act="setDist" data-v="${m}" aria-pressed="${m === D}">${m}</button>`).join('')}</div></div>`;
+
+  const wv = S.wind;
+  const mini = `<div class="mini">
+  <button class="card" data-act="wind" style="flex:1.15;min-width:0;align-items:center;gap:10px;text-align:left">${compass(wv.speed, wv.dir)}
+    <span style="display:flex;flex-direction:column;gap:1px;min-width:0"><span class="sub">Vent · ${wv.dir}°</span>
+    <span class="mono" style="font-size:24px;font-weight:600">${fx(wv.speed, 1)}<span class="mu" style="font-size:13px;margin-left:3px">m/s</span></span></span></button>
+  <div class="card" style="flex:1;min-width:0;flex-direction:column;justify-content:center;gap:6px">
+    <span class="sub">Angle de site</span>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+      <button data-act="site" class="mono" style="background:none;border:0;padding:0;font-size:22px;font-weight:600;min-height:44px">${fx(S.site, 1)}°</button>
+      <button class="btn sm" data-act="site" style="padding:0 10px;font-size:13px">Mesurer</button></div></div></div>`;
+  return head + cards + dist + mini;
+}
+
+// ------------------------------------------------------------------ écran Cibles
+function viewCibles() {
+  const K = kit(), u = S.unit, f = folder(), sp = spot();
+  const rows = [{ name: 'Zéro', note: 'Point de réglage', dist: K.p.zeroDist, zero: true },
+    ...sp.targets.slice().sort((a, b) => a.dist - b.dist)];
+  rows.forEach((r) => { r.s = K.shot(r.dist); if (r.s.ok) { r.e = conv(r.s.elev, r.s.elevCm, K.click); r.d = conv(r.s.wind, r.s.windCm, K.click); } });
+  const sg = (x) => (x < 0 ? '−' : '+');
+  const fmtV = (c) => fmtU(c[u], u, 'big');
+  const deltaTxt = (i) => {
+    if (!i || !rows[i].s.ok || !rows[i - 1].s.ok) return '';
+    const a = rows[i].e[u], b = rows[i - 1].e[u];
+    const dv = u === 'clicks' ? Math.round(a) - Math.round(b) : a - b;
+    return `Δ ${sg(dv)}${fmtU(Math.abs(dv), u, 'big')} depuis ${esc(rows[i - 1].name)}`;
+  };
+  const cards = rows.map((r, i) => {
+    const body = `<div class="row" style="justify-content:space-between;gap:8px"><span style="font-size:17px;font-weight:600">${esc(r.name)}</span><span class="sub">${r.zero ? r.note : deltaTxt(i)}</span></div>
+      <div class="g"><div><span>DISTANCE</span><b class="mono">${r.dist}<small>m</small></b></div>
+      <div><span class="up">HAUT</span><b class="mono up">${r.s.ok ? fmtV(r.e) : '—'}</b></div>
+      <div><span class="sd">DÉRIVE</span><b class="mono sd">${r.s.ok ? fmtV(r.d) : '—'}</b></div></div>`;
+    return r.zero ? `<div class="card tgt">${body}</div>` : `<button class="card tgt" data-act="editTarget" data-id="${r.id}" aria-label="Modifier ${esc(r.name)}">${body}</button>`;
+  }).join('');
+  return `<div class="head"><h1>Cibles</h1>${unitSeg()}</div>
+<div style="display:flex;gap:8px;padding:0 16px">
+  ${[['spot', 'Emplacement', sp.name], ['folder', 'Dossier', f.name]].map(([k, l, v]) => `<button class="card" data-act="pick" data-kind="${k}" style="flex:1;min-width:0;min-height:52px;border-radius:14px;padding:6px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left">
+    <span style="display:flex;flex-direction:column;min-width:0"><span class="sub" style="font-size:12px">${l}</span><span style="font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(v)}</span></span>
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`).join('')}</div>
+<div class="pad" style="padding-top:12px"><button class="card link" data-act="wind">${compass(S.wind.speed, S.wind.dir, 40)}
+  <span class="grow" style="display:flex;flex-direction:column"><span class="sub" style="font-size:12px">Vent pour toutes les cibles</span><span class="mono" style="font-size:18px;font-weight:600">${fx(S.wind.speed, 1)} m/s · ${S.wind.dir}°</span></span>${chev}</button></div>
+<div style="display:flex;flex-direction:column;gap:12px;padding:16px 16px 0">${cards}
+  <p class="sub" style="margin:0;line-height:1.4">Δ : ${u === 'clicks' ? 'clics' : UL[u]} à tourner depuis la cible précédente. Les valeurs se recalculent dès que le vent ou la météo change.</p></div>
+<div style="padding:14px 16px 0"><button class="btn pri" data-act="addTarget" style="width:100%;min-height:52px;font-size:16px;border-radius:14px">+ Ajouter une cible</button></div>`;
+}
+
+// ------------------------------------------------------------------ écran Tableau
+const COLS = {
+  v: { h: 'VITESSE', unit: () => 'm/s', get: (r) => fx(r.s.v, 1) },
+  up: { h: 'HAUT', unit: () => UL[S.unit], color: 'var(--up)', get: (r) => fmtU(r.e[S.unit], S.unit, 'cell') },
+  side: { h: 'DÉRIVE', unit: () => UL[S.unit], color: 'var(--sd)', get: (r) => fmtU(r.w[S.unit], S.unit, 'cell') },
+  energy: { h: 'ÉNERGIE', unit: () => 'J', get: (r) => fx(r.s.energy, 0) },
+  tof: { h: 'VOL', unit: () => 's', get: (r) => r.s.t.toFixed(3) },
+  mach: { h: 'MACH', unit: () => '', get: (r) => r.s.mach.toFixed(2) }
+};
+const COL_LABEL = { v: 'Vitesse', up: 'Haut', side: 'Dérive', energy: 'Énergie', tof: 'Temps de vol', mach: 'Nombre de Mach' };
+
+function tableDists() {
+  const { from, to, step } = S.table, out = [];
+  for (let d = from; d <= to + 1e-9 && out.length < 60; d += step) out.push(Math.round(d * 100) / 100);
+  return out;
+}
+function viewTableau() {
+  const K = kit(), cols = S.table.cols.filter((c) => COLS[c]);
+  const names = {};
+  spot().targets.forEach((t) => { names[t.dist] = t.name; });
+  names[K.p.zeroDist] = 'Zéro';
+  const rows = tableDists().map((dist) => {
+    const s = K.shot(dist), r = { dist, s };
+    if (s.ok) { r.e = conv(s.elev, s.elevCm, K.click); r.w = conv(s.wind, s.windCm, K.click); }
+    return r;
+  });
+  const cells = rows.map((r) => `<tr${names[r.dist] ? ' class="hl"' : ''}><th scope="row" class="l mono"><span style="font-weight:600">${r.dist}</span>${names[r.dist] ? `<small>${esc(names[r.dist])}</small>` : ''}</th>
+      ${cols.map((c) => `<td class="r mono"${COLS[c].color ? ` style="color:${COLS[c].color};font-weight:600"` : ''}>${r.s.ok ? COLS[c].get(r) : '—'}</td>`).join('')}</tr>`).join('');
+  const w = S.weather;
+  return `<div style="padding:16px 16px 0;display:flex;flex-direction:column;gap:4px"><h1>Tableau de tir</h1>
+  <span class="sub">${esc(K.p.name)} · ${esc(K.p.ammo)} · ${fx(w.T, 0)} °C · ${fx(w.P, 0)} hPa · vent ${fx(S.wind.speed, 1)} m/s${S.wind.speed ? ' ' + S.wind.dir + '°' : ''}${S.site ? ' · site ' + fx(S.site, 1) + '°' : ''}</span></div>
+<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:14px 16px 12px">${unitSeg()}
+  <button class="btn sm" data-act="range" style="font-weight:500">${S.table.from}–${S.table.to} m · pas ${S.table.step}</button></div>
+<div class="pad"><div class="tbl${cols.length > 3 ? ' dense' : ''}"><table>
+  <thead><tr><th scope="col" class="l" style="width:22%">DIST.<br>m</th>${cols.map((c) => `<th scope="col" class="r"${COLS[c].color ? ` style="color:${COLS[c].color}"` : ''}>${COLS[c].h}<br>${COLS[c].unit()}</th>`).join('')}</tr></thead>
+  <tbody>${cells}</tbody></table></div>
+  <p class="sub" style="margin:10px 2px 0;line-height:1.4">Haut : + monter, − descendre. Dérive : + à droite, − à gauche.</p></div>
+<div style="display:flex;gap:8px;padding:14px 16px 0"><button class="btn" data-act="cols" style="flex:1">Colonnes</button></div>`;
+}
+
+// ------------------------------------------------------------------ écran Météo
+function viewMeteo() {
+  const w = S.weather, a = B.atmosphere(w);
+  const inp = (label, path, val, unit) => `<label><span>${label}</span><span class="fi"><input data-bind="${path}" inputmode="decimal" autocomplete="off" value="${val}" aria-label="${label}"><i>${unit}</i></span></label>`;
+  return `<div class="head" style="flex-direction:column;align-items:flex-start;gap:4px"><h1>Météo</h1><span class="sub">D'où viennent les conditions utilisées pour le calcul</span></div>
+<div class="stack">
+  <div class="src off"><div class="opt"><input type="radio" disabled aria-label="Ma position"><span class="grow"><b style="font-size:17px">Ma position</b><br><span class="sub">Modèle météo en ligne</span></span><span class="badge">ÉTAPE 2</span></div></div>
+  <div class="src off"><div class="opt"><input type="radio" disabled aria-label="Kestrel"><span class="grow"><b style="font-size:17px">Kestrel (Bluetooth)</b><br><span class="sub">Chrome sur Android uniquement</span></span><span class="badge">ÉTAPE 3</span></div></div>
+  <div class="src on"><div class="opt"><input type="radio" checked aria-label="Saisie manuelle"><span class="grow"><b style="font-size:17px">Saisie manuelle</b><br><span class="sub">Température, pression, humidité · modifié ${ago(w.at)}</span></span></div>
+    <div class="vals">${inp('Température', 'weather.T', w.T, '°C')}${inp('Pression', 'weather.P', w.P, 'hPa')}${inp('Humidité', 'weather.RH', w.RH, '%')}</div>
+    <p class="sub" style="margin:0;line-height:1.4">Pression de station (celle d'un baromètre ou d'un Kestrel), pas ramenée au niveau de la mer. Le vent se règle depuis l'écran Tir ou Cibles.</p>
+    <div class="mono sub" style="display:flex;gap:16px"><span>densité ${a.rho.toFixed(4)} kg/m³</span><span>son ${a.c.toFixed(1)} m/s</span></div></div>
+</div>`;
+}
+
+// ------------------------------------------------------------------ écran Plus
+function viewPlus() {
+  const K = kit();
+  const prof_ = S.profiles.map((p) => {
+    const e = toEngine(p), sgv = B.stability(e, { T: p.zeroT, P: p.zeroP, RH: p.zeroRH }), act = p.id === S.activeId;
+    return `<div class="card" style="${act ? 'border:2px solid var(--tx)' : ''}"><div class="row"><button class="grow" data-act="activate" data-id="${p.id}" style="background:none;border:0;padding:0;text-align:left;min-height:48px" aria-pressed="${act}">
+      <b style="font-size:17px">${esc(p.name)}</b>${act ? ' <span class="badge" style="margin-left:6px">ACTIF</span>' : ''}<br>
+      <span class="sub">${esc(p.ammo)} · ${p.bcModel} ${p.bc} · ${p.v0} m/s · zéro ${p.zeroDist} m</span><br>
+      <span class="sub mono" style="font-size:12px">stabilité Sg ${sgv.toFixed(2)}${sgv < 1.3 ? ' — insuffisante' : ''}${p.sightOk ? '' : ' · hauteur de lunette à confirmer'}</span></button>
+      <button class="btn sm" data-act="editProfile" data-id="${p.id}">Modifier</button></div></div>`;
+  }).join('');
+  const themes = [['dark', 'Sombre'], ['red', 'Rouge'], ['eink', 'E-ink']];
+  return `<div class="head"><h1>Plus</h1></div>
+<div class="stack">
+  <div class="grp" style="margin:0">PROFILS</div>${prof_}
+  <button class="btn" data-act="newProfile" style="min-height:52px">+ Nouveau profil (copie du profil actif)</button>
+  <div class="grp">AFFICHAGE</div>
+  <div class="card" style="display:flex;flex-direction:column;gap:12px">
+    <div class="row" style="justify-content:space-between"><span>Thème</span><div class="seg" role="group" aria-label="Thème">${themes.map(([k, l]) => `<button data-act="theme" data-v="${k}" aria-pressed="${S.theme === k}">${l}</button>`).join('')}</div></div>
+    <label class="fld"><span class="fl">Distances rapides (m), séparées par des virgules</span><span class="fi"><input data-bind="presets" inputmode="text" autocomplete="off" value="${S.presets.join(', ')}"></span></label>
+    <label class="chk"><span>Garder l'écran allumé</span><input type="checkbox" data-bind="wake"${S.wake ? ' checked' : ''}></label>
+  </div>
+  <div class="grp">À PROPOS</div>
+  <div class="card sub" style="line-height:1.5">
+    <b style="color:var(--tx)">Balistique v1.0 · étape 1</b><br>
+    Moteur : traînée G1/G7, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre. Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
+    Pas encore inclus : Coriolis, dérive gyroscopique, multi-BC (étape 3). Vérifie toujours les corrections au tir réel.
+  </div>
+</div>`;
+}
+
+// ------------------------------------------------------------------ rendu
+function render() {
+  const keep = $app.querySelector('.screen')?.scrollTop || 0;
+  const view = { tir: viewTir, cibles: viewCibles, tableau: viewTableau, meteo: viewMeteo, plus: viewPlus }[tab];
+  $app.innerHTML = `<main class="screen" data-tab="${tab}">${view()}</main>${nav()}`;
+  $app.querySelector('.screen').scrollTop = keep;
+  document.documentElement.dataset.theme = S.theme;
+  document.querySelector('meta[name=theme-color]').content = { dark: '#06080A', red: '#000000', eink: '#FFFFFF' }[S.theme];
+}
+
+// ------------------------------------------------------------------ feuilles
+function sheet({ title, body, submit = 'Enregistrer', onSubmit, onOpen, foot = '' }) {
+  $sheet.innerHTML = `<form novalidate><div class="sh-h"><h2>${esc(title)}</h2><button type="button" class="sq" data-act="closeSheet" aria-label="Fermer">${svg('M6 6l12 12M18 6L6 18')}</button></div>
+    <div class="sh-b">${body}<div class="err" role="alert"></div></div>
+    <div class="sh-f">${foot}<button type="button" class="btn" data-act="closeSheet">${onSubmit ? 'Annuler' : 'Fermer'}</button>${onSubmit ? `<button class="btn pri" type="submit">${submit}</button>` : ''}</div></form>`;
+  const form = $sheet.querySelector('form');
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    if (!onSubmit) return;
+    const r = onSubmit(new FormData(form), form);
+    if (typeof r === 'string') { form.querySelector('.err').textContent = r; return; }
+    $sheet.close(); persist(); render();
+  };
+  const cleanup = onOpen && onOpen(form);
+  $sheet.addEventListener('close', () => cleanup && cleanup(), { once: true });
+  $sheet.showModal();
+}
+const fld = (label, name, val, { unit = '', hint = '', mode = 'decimal' } = {}) =>
+  `<label class="fld"><span class="fl">${label}</span><span class="fi"><input name="${name}" inputmode="${mode}" autocomplete="off" value="${esc(val)}">${unit ? `<i>${unit}</i>` : ''}</span>${hint ? `<small>${hint}</small>` : ''}</label>`;
+const inRange = (v, a, b) => Number.isFinite(v) && v >= a && v <= b;
+
+function windSheet() {
+  const dirs = [[0, 'De face'], [45, '45°'], [90, 'Droite'], [135, '135°'], [180, 'Arrière'], [225, '225°'], [270, 'Gauche'], [315, '315°']];
+  sheet({
+    title: 'Vent',
+    body: `<div class="row" style="justify-content:center;gap:16px"><button type="button" class="step" data-step="speed" data-d="-0.5" aria-label="Moins 0.5 m/s">−</button>
+      <div style="flex:1">${fld('Vitesse', 'speed', S.wind.speed, { unit: 'm/s' })}</div><button type="button" class="step" data-step="speed" data-d="0.5" aria-label="Plus 0.5 m/s">+</button></div>
+      ${fld('Direction : d\'où vient le vent', 'dir', S.wind.dir, { unit: '°', hint: '0° = vent de face, 90° = vent venant de la droite, 180° = vent arrière, 270° = de la gauche.' })}
+      <div class="chips" style="flex-wrap:wrap">${dirs.map(([d, l]) => `<button type="button" data-set="dir" data-val="${d}" style="flex:1 0 22%">${l}</button>`).join('')}</div>`,
+    onSubmit: (fd) => {
+      const sp = num(fd.get('speed')), dr = num(fd.get('dir'));
+      if (!inRange(sp, 0, 40)) return 'La vitesse doit être entre 0 et 40 m/s.';
+      if (!inRange(dr, -360, 360)) return 'La direction doit être entre 0° et 359°.';
+      S.wind = { speed: Math.round(sp * 10) / 10, dir: ((Math.round(dr) % 360) + 360) % 360 };
+    }
+  });
+}
+
+function siteSheet() {
+  sheet({
+    title: 'Angle de site',
+    body: `<p class="sub" style="margin:0;line-height:1.4">Positif = cible plus haute que toi. Pour mesurer : pose le téléphone à plat sur l'arme, écran vers le haut, haut de l'écran vers la cible.</p>
+      <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px"><div><span class="sub">Mesure du capteur</span><br><b id="live" class="mono" style="font-size:28px">…</b></div>
+      <div style="display:flex;gap:8px"><button type="button" class="btn sm" id="flip">± signe</button><button type="button" class="btn sm" id="use">Utiliser</button></div></div>
+      ${fld('Angle de site', 'site', S.site, { unit: '°', hint: 'Entre −60° et +60°. Mesure à contrôler à la première utilisation (capteur non testable hors du téléphone).' })}`,
+    onSubmit: (fd) => { const v = num(fd.get('site')); if (!inRange(v, -60, 60)) return 'L\'angle doit être entre −60° et +60°.'; S.site = Math.round(v * 10) / 10; },
+    onOpen: (form) => {
+      const buf = []; let last = null, sign = 1; const live = form.querySelector('#live');
+      const h = (e) => {
+        const a = e.accelerationIncludingGravity;
+        if (!a || a.x == null) return;
+        buf.push(Math.atan2(a.y, Math.hypot(a.x, a.z)) * 180 / Math.PI); if (buf.length > 8) buf.shift();
+        last = sign * buf.reduce((s, x) => s + x, 0) / buf.length; live.textContent = fx(last, 1) + '°';
+      };
+      window.addEventListener('devicemotion', h);
+      const t = setTimeout(() => { if (last === null) live.textContent = 'indisponible'; }, 1500);
+      form.querySelector('#use').onclick = () => { if (last !== null) form.elements.site.value = last.toFixed(1); };
+      form.querySelector('#flip').onclick = () => { sign = -sign; if (last !== null) { last = -last; live.textContent = fx(last, 1) + '°'; } };
+      return () => { window.removeEventListener('devicemotion', h); clearTimeout(t); };
+    }
+  });
+}
+
+function distSheet() {
+  sheet({ title: 'Distance', body: fld('Distance de la cible', 'd', S.dist, { unit: 'm' }),
+    onSubmit: (fd) => { const v = num(fd.get('d')); if (!inRange(v, 1, 2000)) return 'La distance doit être entre 1 et 2000 m.'; S.dist = Math.round(v * 10) / 10; } });
+}
+
+function targetSheet(id) {
+  const sp = spot(), t = id ? sp.targets.find((x) => x.id === id) : null;
+  sheet({
+    title: t ? 'Modifier la cible' : 'Nouvelle cible',
+    body: fld('Nom', 'name', t ? t.name : `Gong ${sp.targets.length + 1}`, { mode: 'text' }) + fld('Distance', 'dist', t ? t.dist : S.dist, { unit: 'm' }),
+    foot: t ? `<button type="button" class="btn" data-act="delTarget" data-id="${t.id}" style="color:var(--err)">Supprimer</button>` : '',
+    onSubmit: (fd) => {
+      const name = String(fd.get('name')).trim(), d = num(fd.get('dist'));
+      if (!name) return 'Donne un nom à la cible.';
+      if (!inRange(d, 1, 2000)) return 'La distance doit être entre 1 et 2000 m.';
+      if (t) { t.name = name; t.dist = d; } else sp.targets.push({ id: uid(), name, dist: d });
+    }
+  });
+}
+
+function rangeSheet() {
+  const t = S.table;
+  sheet({
+    title: 'Plage du tableau',
+    body: `<div class="two">${fld('De', 'from', t.from, { unit: 'm' })}${fld('À', 'to', t.to, { unit: 'm' })}</div>${fld('Pas', 'step', t.step, { unit: 'm' })}`,
+    onSubmit: (fd) => {
+      const from = num(fd.get('from')), to = num(fd.get('to')), step = num(fd.get('step'));
+      if (!inRange(from, 1, 2000) || !inRange(to, 1, 2000) || !(to > from)) return 'Entre deux distances valides, la seconde plus grande.';
+      if (!inRange(step, 1, 500) || (to - from) / step > 59) return 'Pas invalide (60 lignes au maximum).';
+      S.table = { ...S.table, from, to, step };
+    }
+  });
+}
+
+function colsSheet() {
+  sheet({
+    title: 'Colonnes du tableau',
+    body: Object.keys(COLS).map((c) => `<label class="chk"><span>${COL_LABEL[c]}</span><input type="checkbox" name="c_${c}"${S.table.cols.includes(c) ? ' checked' : ''}></label>`).join(''),
+    onSubmit: (fd) => {
+      const cols = Object.keys(COLS).filter((c) => fd.get('c_' + c));
+      if (!cols.length) return 'Garde au moins une colonne.';
+      S.table.cols = cols;
+    }
+  });
+}
+
+function pickSheet(kind) {
+  const isF = kind === 'folder', items = isF ? S.folders : folder().spots, cur = isF ? S.folderId : S.spotId;
+  const curItem = items.find((i) => i.id === cur) || items[0];
+  sheet({
+    title: isF ? 'Dossier' : 'Emplacement',
+    body: items.map((i) => `<button type="button" class="pick" data-act="pickSet" data-kind="${kind}" data-id="${i.id}" aria-pressed="${i.id === curItem.id}">${esc(i.name)}</button>`).join('') +
+      fld('Nom (pour renommer ou créer)', 'name', curItem.name, { mode: 'text' }),
+    foot: `<button type="button" class="btn" data-act="pickRename" data-kind="${kind}">Renommer</button><button type="button" class="btn" data-act="pickNew" data-kind="${kind}">Nouveau</button><button type="button" class="btn" data-act="pickDel" data-kind="${kind}" style="color:var(--err)">Suppr.</button>`
+  });
+}
+
+const PF = [
+  ['g', 'PROFIL'], ['name', 'Nom du profil', 'text'], ['ammo', 'Munition', 'text'],
+  ['g', 'BALISTIQUE'], ['bcModel', 'Modèle de traînée', 'sel', ['G1', 'G7']], ['bc', 'Coefficient balistique (BC)', 'lb/in²', 0.01, 2],
+  ['v0', 'Vitesse initiale V0', 'm/s', 50, 1500], ['vTemp', 'Température de mesure de V0', '°C', -40, 60],
+  ['tempSens', 'Sensibilité de la poudre', 'm/s par °C', -5, 5, '0 = désactivée. Ajoute (ou retire) cette vitesse par degré d\'écart avec la température de mesure.'],
+  ['g', 'BALLE'], ['massG', 'Masse', 'g', 0.1, 60], ['diaMm', 'Diamètre', 'mm', 2, 20], ['lenMm', 'Longueur', 'mm', 2, 100],
+  ['g', 'CANON'], ['twistIn', 'Pas de rayure (1 tour en…)', 'pouces', 2, 40],
+  ['g', 'LUNETTE'], ['scope', 'Modèle', 'text'], ['focal', 'Plan focal', 'sel', ['FFP', 'SFP']],
+  ['clickVal', "Valeur d'un clic", '', 0.01, 5], ['clickUnit', 'Unité du clic', 'sel', ['mrad', 'moa']],
+  ['sightCm', "Hauteur de la lunette (axe du canon → centre de la lunette)", 'cm', 0.5, 20, '1 cm d\'erreur ≈ 1 clic à 100 m.'],
+  ['g', 'ZÉRO'], ['zeroDist', 'Distance du zéro', 'm', 5, 1000], ['zeroT', 'Température au zéro', '°C', -40, 60],
+  ['zeroP', 'Pression au zéro (station)', 'hPa', 300, 1100], ['zeroRH', 'Humidité au zéro', '%', 0, 100]
+];
+
+function profileSheet(id) {
+  const p = S.profiles.find((x) => x.id === id);
+  const body = PF.map(([k, label, type, a, b, hint]) => {
+    if (k === 'g') return `<div class="grp">${label}</div>`;
+    if (type === 'text') return fld(label, k, p[k], { mode: 'text' });
+    if (type === 'sel') return `<label class="fld"><span class="fl">${label}</span><span class="fi"><select name="${k}">${a.map((o) => `<option${p[k] === o ? ' selected' : ''}>${o}</option>`).join('')}</select></span></label>`;
+    return fld(label, k, p[k], { unit: type, hint });
+  }).join('') + `<label class="chk"><span>J'ai mesuré la hauteur de lunette</span><input type="checkbox" name="sightOk"${p.sightOk ? ' checked' : ''}></label>`;
+  sheet({
+    title: 'Profil', body,
+    foot: `<button type="button" class="btn" data-act="dupProfile" data-id="${p.id}">Dupliquer</button>${S.profiles.length > 1 ? `<button type="button" class="btn" data-act="delProfile" data-id="${p.id}" style="color:var(--err)">Suppr.</button>` : ''}`,
+    onSubmit: (fd) => {
+      const n = { ...p };
+      for (const [k, label, type, a, b] of PF) {
+        if (k === 'g') continue;
+        if (type === 'text') { n[k] = String(fd.get(k)).trim() || p[k]; continue; }
+        if (type === 'sel') { n[k] = fd.get(k); continue; }
+        const v = num(fd.get(k));
+        if (!inRange(v, a, b)) return `${label} : valeur attendue entre ${a} et ${b}.`;
+        n[k] = v;
+      }
+      n.sightOk = !!fd.get('sightOk');
+      Object.assign(p, n);
+    }
+  });
+}
+
+// ------------------------------------------------------------------ actions
+const A = {
+  tab: (d) => { tab = d.v; },
+  unit: (d) => { S.unit = d.v; },
+  dist: (d) => { S.dist = Math.min(2000, Math.max(5, S.dist + Number(d.d))); },
+  setDist: (d) => { S.dist = Number(d.v); },
+  distEdit: distSheet, wind: windSheet, site: siteSheet, range: rangeSheet, cols: colsSheet,
+  theme: (d) => { S.theme = d.v; },
+  activate: (d) => { S.activeId = d.id; },
+  editProfile: (d) => profileSheet(d.id),
+  newProfile: () => {
+    const p = { ...prof(), id: uid(), name: 'Nouveau profil', sightOk: false };
+    S.profiles.push(p); S.activeId = p.id; profileSheet(p.id);
+  },
+  dupProfile: (d) => { const p = S.profiles.find((x) => x.id === d.id); const c = { ...p, id: uid(), name: p.name + ' (copie)' }; S.profiles.push(c); S.activeId = c.id; $sheet.close(); profileSheet(c.id); },
+  delProfile: (d) => {
+    if (S.profiles.length < 2) return;
+    S.profiles = S.profiles.filter((x) => x.id !== d.id);
+    if (S.activeId === d.id) S.activeId = S.profiles[0].id;
+    $sheet.close();
+  },
+  addTarget: () => targetSheet(null),
+  editTarget: (d) => targetSheet(d.id),
+  delTarget: (d) => { const sp = spot(); sp.targets = sp.targets.filter((t) => t.id !== d.id); $sheet.close(); },
+  pick: (d) => pickSheet(d.kind),
+  pickSet: (d) => {
+    if (d.kind === 'folder') { S.folderId = d.id; S.spotId = folder().spots[0].id; } else S.spotId = d.id;
+    $sheet.close();
+  },
+  pickRename: (d) => {
+    const name = $sheet.querySelector('[name=name]').value.trim(); if (!name) return;
+    (d.kind === 'folder' ? folder() : spot()).name = name; $sheet.close();
+  },
+  pickNew: (d) => {
+    const name = $sheet.querySelector('[name=name]').value.trim() || (d.kind === 'folder' ? 'Nouveau dossier' : 'Nouvel emplacement');
+    if (d.kind === 'folder') {
+      const sp = { id: uid(), name: 'Emplacement 1', targets: [] }, f = { id: uid(), name, spots: [sp] };
+      S.folders.push(f); S.folderId = f.id; S.spotId = sp.id;
+    } else { const sp = { id: uid(), name, targets: [] }; folder().spots.push(sp); S.spotId = sp.id; }
+    $sheet.close();
+  },
+  pickDel: (d) => {
+    if (d.kind === 'folder') {
+      if (S.folders.length < 2) return;
+      S.folders = S.folders.filter((f) => f.id !== S.folderId); S.folderId = S.folders[0].id; S.spotId = S.folders[0].spots[0].id;
+    } else {
+      const f = folder(); if (f.spots.length < 2) return;
+      f.spots = f.spots.filter((s) => s.id !== S.spotId); S.spotId = f.spots[0].id;
+    }
+    $sheet.close();
+  },
+  closeSheet: () => $sheet.close()
+};
+
+document.addEventListener('click', (ev) => {
+  const set = ev.target.closest('[data-set]');
+  if (set) { const f = set.closest('form'); if (f) f.elements[set.dataset.set].value = set.dataset.val; return; }
+  const st = ev.target.closest('[data-step]');
+  if (st) {
+    const i = st.closest('form').elements[st.dataset.step], v = num(i.value);
+    i.value = Math.max(0, Math.round(((Number.isFinite(v) ? v : 0) + Number(st.dataset.d)) * 10) / 10);
+    return;
+  }
+  if (ev.target === $sheet) { $sheet.close(); return; }          // clic sur le fond
+  const el = ev.target.closest('[data-act]');
+  if (!el || !A[el.dataset.act]) return;
+  A[el.dataset.act](el.dataset, el);
+  persist(); render();
+});
+
+// Champs liés directement à l'état (onglets Météo et Plus).
+document.addEventListener('change', (ev) => {
+  const el = ev.target.closest('[data-bind]');
+  if (!el) return;
+  const path = el.dataset.bind;
+  if (path === 'wake') { S.wake = el.checked; wake(); }
+  else if (path === 'presets') {
+    const list = el.value.split(/[;,\s]+/).map(num).filter((x) => inRange(x, 1, 2000)).slice(0, 6);
+    if (list.length) S.presets = list;
+  } else {
+    const [o, k] = path.split('.'), v = num(el.value), lim = { T: [-50, 60], P: [300, 1100], RH: [0, 100] }[k];
+    if (inRange(v, lim[0], lim[1])) { S[o][k] = v; S[o].at = Date.now(); }
+  }
+  persist(); render();
+});
+
+// Écran allumé pendant le tir.
+let lock = null;
+async function wake() {
+  try {
+    if (S.wake && 'wakeLock' in navigator && document.visibilityState === 'visible' && !lock) {
+      lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; });
+    } else if (!S.wake && lock) { await lock.release(); lock = null; }
+  } catch { lock = null; }
+}
+document.addEventListener('visibilitychange', wake);
+
+render();
+wake();
+setInterval(() => { if (!document.hidden && !$sheet.open && (tab === 'tir' || tab === 'meteo')) render(); }, 60000);   // « il y a X min »
+navigator.storage?.persist?.().catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
