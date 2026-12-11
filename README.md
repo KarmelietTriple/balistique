@@ -15,6 +15,11 @@ build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
 conditions du zéro distinctes des conditions de tir, facteur de stabilité de Miller.
 
+Thèmes (écran Plus → Thème) : Sombre, Rouge (vision nocturne), E-ink (plein soleil, monochrome), Kaki & orange, Ambre (noir et ambre),
+Sable (fond clair coloré, plein soleil) et Marine & jaune. Les 7 respectent un contraste d'au moins 4.5:1 (vérifié par `test/modules.mjs`).
+Pour en ajouter un : un bloc `[data-theme=nom]` dans `css/app.css`, sa couleur de barre dans `THEME_META` (`js/store.js`) et une entrée dans
+la liste `themes` de `js/app.js` ; les tests signalent un oubli.
+
 ## Étape 2 — ce qui a été fait
 
 **Météo par position** (écran Météo → « Ma position »).
@@ -121,12 +126,12 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
   avec vent oblique, soit 0.3 % de la correction), effet du vent ≤ 0.02 MOA.
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
 
-`node test/modules.mjs` (73 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+`node test/modules.mjs` (80 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
 délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
-(aller-retour, fichiers invalides ou hostiles) et cohérence du cache hors-ligne.
+(aller-retour, fichiers invalides ou hostiles), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
 
-`node test/e2e.mjs` (75 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
-échecs, hors-ligne avec le service worker, partage simulé, petits écrans (320 px). `SHOTS=dossier` enregistre des captures.
+`node test/e2e.mjs` (87 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
+échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.

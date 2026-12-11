@@ -3,7 +3,7 @@ import * as B from './ballistics.js';
 import * as W from './weather.js';
 import * as RET from './reticle.js';
 import * as X from './export.js';
-import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf } from './store.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, THEME_META } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
@@ -246,14 +246,15 @@ function viewPlus() {
       <span class="sub mono" style="font-size:12px">stabilité Sg ${sgv.toFixed(2)}${sgv < 1.3 ? ' — insuffisante' : ''}${p.sightOk ? '' : ' · hauteur de lunette à confirmer'}</span></button>
       <button class="btn sm" data-act="editProfile" data-id="${p.id}">Modifier</button></div></div>`;
   }).join('');
-  const themes = [['dark', 'Sombre'], ['red', 'Rouge'], ['eink', 'E-ink']];
+  const themes = [['dark', 'Sombre'], ['red', 'Rouge'], ['eink', 'E-ink'], ['kaki', 'Kaki & orange'], ['ambre', 'Ambre'], ['sable', 'Sable'], ['marine', 'Marine & jaune']];
   return `<div class="head"><h1>Plus</h1></div>
 <div class="stack">
   <div class="grp" style="margin:0">PROFILS</div>${prof_}
   <button class="btn" data-act="newProfile" style="min-height:52px">+ Nouveau profil (copie du profil actif)</button>
   <div class="grp">AFFICHAGE</div>
   <div class="card" style="display:flex;flex-direction:column;gap:12px">
-    <div class="row" style="justify-content:space-between"><span>Thème</span><div class="seg" role="group" aria-label="Thème">${themes.map(([k, l]) => `<button data-act="theme" data-v="${k}" aria-pressed="${S.theme === k}">${l}</button>`).join('')}</div></div>
+    <div class="grp" style="margin:0">THÈME</div>
+    <div class="themes" role="group" aria-label="Thème">${themes.map(([k, l]) => `<button class="sw" data-theme="${k}" data-act="theme" data-v="${k}" aria-pressed="${S.theme === k}"><i aria-hidden="true"></i>${l}</button>`).join('')}</div>
     <label class="fld"><span class="fl">Distances rapides (m), séparées par des virgules</span><span class="fi"><input data-bind="presets" inputmode="text" autocomplete="off" value="${S.presets.join(', ')}"></span></label>
     <label class="chk"><span>Garder l'écran allumé</span><input type="checkbox" data-bind="wake"${S.wake ? ' checked' : ''}></label>
   </div>
@@ -277,7 +278,7 @@ function render() {
   $app.innerHTML = `<main class="screen" data-tab="${tab}">${view()}</main>${nav()}`;
   $app.querySelector('.screen').scrollTop = keep;
   document.documentElement.dataset.theme = S.theme;
-  document.querySelector('meta[name=theme-color]').content = { dark: '#06080A', red: '#000000', eink: '#FFFFFF' }[S.theme];
+  document.querySelector('meta[name=theme-color]').content = THEME_META[S.theme] || THEME_META.dark;
 }
 
 // ------------------------------------------------------------------ feuilles

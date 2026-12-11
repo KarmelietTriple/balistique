@@ -7,7 +7,7 @@ import * as B from '../js/ballistics.js';
 import * as W from '../js/weather.js';
 import * as R from '../js/reticle.js';
 import * as X from '../js/export.js';
-import { defaults, czProfile, exportData, sanitize, reticleOf } from '../js/store.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf, THEMES, THEME_META } from '../js/store.js';
 
 let fails = 0, total = 0;
 const check = (ok, label, detail = '') => {
@@ -168,6 +168,36 @@ console.log('\nS. Sauvegarde / restauration');
   const p = czProfile();
   check(JSON.stringify(reticleOf(p)) === '{"style":"ticks","unit":"mrad","mag":null,"magRef":null}', 'ancien profil sans réticule : dessin « traits », unité = celle du clic');
   check(reticleOf({ ...p, clickUnit: 'moa' }).unit === 'moa' && reticleOf({ ...p, reticle: { style: 'zzz', unit: 'q', mag: -1, magRef: 'x' } }).style === 'ticks', 'réglages de réticule invalides → valeurs par défaut');
+}
+
+// ------------------------------------------------------------------ T. thèmes
+console.log('\nT. Thèmes');
+{
+  const root = new URL('..', import.meta.url), css = readFileSync(new URL('css/app.css', root), 'utf8'), app = readFileSync(new URL('js/app.js', root), 'utf8');
+  const blockOf = (t) => (css.match(t === 'dark' ? /:root, \[data-theme=dark\] \{([^}]*)\}/ : new RegExp(`\\[data-theme=${t}\\] \\{([^}]*)\\}`)) || [])[1];
+  const vars = (b) => Object.fromEntries([...b.matchAll(/--([a-z0-9]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+  const V = Object.fromEntries(THEMES.map((t) => [t, blockOf(t) ? vars(blockOf(t)) : null]));
+  const names = Object.keys(V.dark || {});
+  check(THEMES.length === 7 && THEMES.every((t) => V[t]), 'chaque thème a son bloc CSS', THEMES.join(', '));
+  const missing = THEMES.flatMap((t) => names.filter((n) => !(n in V[t])).map((n) => `${t}:${n}`));
+  check(names.length >= 22 && missing.length === 0, 'chaque thème définit toutes les variables de couleur', `${names.length} variables${missing.length ? ', manque ' + missing.join(' ') : ''}`);
+  const hex6 = (h) => (/^#[0-9a-f]{3}$/i.test(h) ? '#' + [...h.slice(1)].map((c) => c + c).join('') : h).toLowerCase();   // #000 = #000000
+  check(THEMES.every((t) => hex6(V[t].bg) === hex6(THEME_META[t])), 'couleur de la barre du navigateur = fond du thème', THEMES.filter((t) => hex6(V[t].bg) !== hex6(THEME_META[t])).join(','));
+  const ui = [...app.match(/const themes = \[(.*?)\];/)[1].matchAll(/\['(\w+)',/g)].map((m) => m[1]);
+  check(ui.join() === THEMES.join(), "le sélecteur de l'écran Plus propose exactement les thèmes existants", ui.join(', '));
+  const lum = (h) => { const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+  const cr = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  // texte et chiffres sur le fond et sur les cartes : 4.5:1 (AA) ; bouton plein : texte du bouton sur sa couleur
+  const bad = [];
+  for (const t of THEMES) {
+    for (const k of ['tx', 'mu', 'up', 'sd', 'warn', 'err']) for (const bg of ['bg', 's1']) if (cr(V[t][k], V[t][bg]) < 4.5) bad.push(`${t}:${k}/${bg} ${cr(V[t][k], V[t][bg]).toFixed(1)}`);
+    if (cr(V[t].btnfg, V[t].btn) < 4.5) bad.push(`${t}:bouton ${cr(V[t].btnfg, V[t].btn).toFixed(1)}`);
+    if (cr(V[t].segfg, V[t].seg) < 4.5) bad.push(`${t}:sélecteur ${cr(V[t].segfg, V[t].seg).toFixed(1)}`);
+  }
+  check(bad.length === 0, 'contrastes ≥ 4.5:1 (texte, chiffres, avertissements, boutons) dans tous les thèmes', bad.join(' ; ') || `${THEMES.length} thèmes`);
+  const colour = THEMES.filter((t) => t !== 'eink');       // l'e-ink est monochrome par conception
+  check(colour.every((t) => hex6(V[t].up) !== hex6(V[t].sd)), 'HAUT et DÉRIVE ont une couleur différente dans chaque thème en couleur', colour.length + ' thèmes');
+  check(sanitize({ v: 1, profiles: [czProfile()], theme: 'marine' }).theme === 'marine' && sanitize({ v: 1, profiles: [czProfile()], theme: 'neon' }).theme === 'dark', 'sauvegarde : thème connu conservé, inconnu → sombre');
 }
 
 // ------------------------------------------------------------------ P. service worker

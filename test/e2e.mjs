@@ -349,7 +349,7 @@ console.log('\n8. Hors-ligne');
   await page.evaluate(() => navigator.serviceWorker.ready);
   const cached = await page.evaluate(async () => { const k = await caches.keys(); const c = await caches.open(k[0]); return { name: k[0], n: (await c.keys()).length }; });
   const expected = readFileSync(join(ROOT, 'sw.js'), 'utf8').match(/const FILES = \[([\s\S]*?)\];/)[1].match(/'[^']+'/g).length;
-  check(cached.name === 'ballistique-v1.1.0' && cached.n === expected, 'tous les fichiers (nouveaux modules compris) sont en cache', `${cached.n}/${expected} dans ${cached.name}`);
+  check(cached.name === readFileSync(join(ROOT, 'sw.js'), 'utf8').match(/VERSION = '([^']+)'/)[1] && cached.n === expected, 'tous les fichiers (nouveaux modules compris) sont en cache', `${cached.n}/${expected} dans ${cached.name}`);
   await ctx.unroute('https://api.open-meteo.com/**');      // plus de simulation : la requête part pour de bon, et le réseau est coupé
   await ctx.setOffline(true);
   await page.reload(); await page.waitForSelector('nav');
@@ -380,6 +380,33 @@ console.log('\n9. Petit écran (320 px) et captures');
   await page.click('dialog [data-act=closeSheet]'); await tab(page, 'tableau'); await page.click('[data-act=exportSheet]');
   check(await noOverflow(page), 'Export : pas de débordement à 320 px');
   await ctx.close();
+}
+
+// ------------------------------------------------------------------ 10. thèmes
+console.log('\n10. Thèmes');
+{
+  const rgb = (h) => { const x = h.replace('#', ''); const f = x.length === 3 ? [...x].map((c) => c + c).join('') : x; return `rgb(${parseInt(f.slice(0, 2), 16)}, ${parseInt(f.slice(2, 4), 16)}, ${parseInt(f.slice(4, 6), 16)})`; };
+  const EXPECT = { dark: '#06080A', red: '#000000', eink: '#FFFFFF', kaki: '#2F3622', ambre: '#000000', sable: '#E3D6B4', marine: '#0A1630' };
+  const { ctx, page } = await open();
+  await tab(page, 'plus');
+  check((await page.locator('.sw').count()) === 7, '7 pastilles de thème dans l\'écran Plus');
+  const sw = await page.locator('.sw').evaluateAll((els) => els.map((e) => ({ t: e.dataset.theme, bg: getComputedStyle(e).backgroundColor, fg: getComputedStyle(e).color })));
+  check(new Set(sw.map((x) => x.bg + x.fg)).size === 7 && sw.every((x) => x.bg === rgb(EXPECT[x.t])), 'chaque pastille est dessinée dans les couleurs de son propre thème', sw.map((x) => x.t).join(','));
+  await shot(page, '14-plus-themes');
+  for (const [t, bg] of Object.entries(EXPECT)) {
+    await page.click(`.sw[data-v=${t}]`);
+    const got = await page.evaluate(() => ({ th: document.documentElement.dataset.theme, bg: getComputedStyle(document.body).backgroundColor, meta: document.querySelector('meta[name=theme-color]').content, pressed: [...document.querySelectorAll('.sw[aria-pressed=true]')].map((e) => e.dataset.theme) }));
+    check(got.th === t && got.bg === rgb(bg) && got.meta.toLowerCase() === bg.toLowerCase() && got.pressed.join() === t, `thème ${t} : fond, barre du navigateur et pastille active`, `${got.bg} / ${got.meta}`);
+    if (!['dark', 'red', 'eink'].includes(t)) { await tab(page, 'tir'); await shot(page, `15-tir-${t}`); await tab(page, 'plus'); }
+  }
+  await page.click('.sw[data-v=sable]'); await page.reload(); await page.waitForSelector('nav');
+  check((await page.evaluate(() => document.documentElement.dataset.theme)) === 'sable' && (await state(page)).theme === 'sable', 'le thème choisi est conservé après rechargement');
+  check(await noOverflow(page), 'pas de débordement avec le sélecteur de thèmes (390 px)');
+  await ctx.close();
+  const small = await browser.newContext({ viewport: { width: 320, height: 640 }, serviceWorkers: 'block' });
+  const pg = await small.newPage(); await pg.goto(BASE); await pg.waitForSelector('nav'); await tab(pg, 'plus');
+  check(await noOverflow(pg) && (await pg.locator('.sw').evaluateAll((els) => els.every((e) => e.scrollWidth <= e.clientWidth + 1))), 'pastilles lisibles et sans débordement à 320 px (« Marine & jaune » comprise)');
+  await shot(pg, '16-plus-themes-320'); await small.close();
 }
 
 console.log(`\n${problems.length ? 'Erreurs de page :\n  ' + problems.join('\n  ') + '\n' : ''}`);

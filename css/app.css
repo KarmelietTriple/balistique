@@ -17,6 +17,30 @@
   --up:#000; --upbg:#E4E4E4; --sd:#000; --ok:#000; --warn:#000; --err:#000;
   --btn:#000; --btnfg:#fff; --nav:#fff; --scrim:rgba(0,0,0,.45);
 }
+[data-theme=kaki] {
+  --bg:#2F3622; --s1:#3B432C; --s2:#343B27; --s3:#4D5738; --s4:#444D32; --seg:#5E6A45; --segfg:#FFE0B0;
+  --bd:#566040; --bd2:#444C33; --bd3:#6F7B54; --tx:#FFB347; --mu:#CDA86B;
+  --up:#FFD54F; --upbg:#4A3E18; --sd:#E8F0D0; --ok:#B8E07A; --warn:#FFD54F; --err:#FF9E8A;
+  --btn:#FFB347; --btnfg:#2F3622; --nav:#272D1B; --scrim:rgba(0,0,0,.62);
+}
+[data-theme=ambre] {
+  --bg:#000000; --s1:#0F0A00; --s2:#080500; --s3:#241800; --s4:#1A1100; --seg:#4A3000; --segfg:#FFC24D;
+  --bd:#4A3000; --bd2:#2E1D00; --bd3:#6B4700; --tx:#FFB000; --mu:#C08A00;
+  --up:#FFD35C; --upbg:#2E1D00; --sd:#FF7A1A; --ok:#FFB000; --warn:#FFD35C; --err:#FF9A66;
+  --btn:#FFB000; --btnfg:#000000; --nav:#050300; --scrim:rgba(0,0,0,.75);
+}
+[data-theme=sable] {
+  --bg:#E3D6B4; --s1:#EDE3C6; --s2:#DCCFAA; --s3:#CDBE94; --s4:#D4C69E; --seg:#3B2F1A; --segfg:#F5EBCF;
+  --bd:#A8976B; --bd2:#C2B386; --bd3:#7C6A3F; --tx:#231B0C; --mu:#5C4E30;
+  --up:#8A2D0B; --upbg:#D9B98E; --sd:#0F4C5C; --ok:#2E6B2E; --warn:#7A4E00; --err:#9B1C1C;
+  --btn:#231B0C; --btnfg:#F5EBCF; --nav:#D6C8A0; --scrim:rgba(0,0,0,.45);
+}
+[data-theme=marine] {
+  --bg:#0A1630; --s1:#12234A; --s2:#0E1C3D; --s3:#1D3366; --s4:#172B58; --seg:#2A4488; --segfg:#FFE14D;
+  --bd:#26407A; --bd2:#1B3163; --bd3:#3A5AA5; --tx:#FFE14D; --mu:#C9B86A;
+  --up:#FFFFFF; --upbg:#26407A; --sd:#7FD4FF; --ok:#8FE388; --warn:#FFE14D; --err:#FFA39A;
+  --btn:#FFE14D; --btnfg:#0A1630; --nav:#07102A; --scrim:rgba(0,0,0,.62);
+}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font-family:'IBM Plex Sans',system-ui,sans-serif;
   -webkit-text-size-adjust:100%;overscroll-behavior:none}
@@ -161,3 +185,9 @@ button.opt{width:100%;background:none;border:0;padding:0;text-align:left;color:i
   .mini .btn.sm{padding:0 8px}
   .seg button{min-width:48px;padding:0 6px}
 }
+
+/* sélecteur de thème : chaque pastille porte data-theme et s'affiche donc dans les couleurs de son thème */
+.themes{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sw{display:flex;align-items:center;gap:8px;min-height:48px;padding:0 10px;border-radius:12px;border:2px solid var(--bd3);background:var(--bg);color:var(--tx);font-size:14px;font-weight:500;text-align:left}
+.sw i{flex:none;width:18px;height:18px;border-radius:50%;background:var(--up);box-shadow:inset 0 0 0 2px var(--sd)}
+.sw[aria-pressed=true]{border:3px solid var(--tx);font-weight:600;padding:0 9px}

@@ -1,6 +1,6 @@
 // Service worker : l'application fonctionne hors-ligne (cache de l'ensemble des fichiers).
 // Incrémenter VERSION à chaque modification des fichiers pour que les téléphones se mettent à jour.
-const VERSION = 'ballistique-v1.1.0';
+const VERSION = 'ballistique-v1.1.1';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css', 'fonts/fonts.css',
   'fonts/IBMPlexMono-500.woff2', 'fonts/IBMPlexMono-600.woff2',
