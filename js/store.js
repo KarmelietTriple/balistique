@@ -24,8 +24,9 @@ export function defaults() {
   const folder = { id: uid(), name: 'Dossier 1', spots: [spot] };
   return {
     v: 1, profiles: [p], activeId: p.id,
-    weather: { T: 15, P: 1000, RH: 78, at: Date.now() },
-    wind: { speed: 0, dir: 0 }, site: 0, dist: 100, unit: 'clicks',
+    // src : 'manual' | 'gps' (modèle en ligne) ; pos et model n'existent qu'après une actualisation réussie
+    weather: { T: 15, P: 1000, RH: 78, at: Date.now(), src: 'manual' },
+    wind: { speed: 0, dir: 0 }, azimuth: null, site: 0, dist: 100, unit: 'clicks',
     presets: [50, 75, 100, 125, 150],
     folders: [folder], folderId: folder.id, spotId: spot.id,
     table: { from: 50, to: 120, step: 10, cols: ['v', 'up', 'side'] },
@@ -41,6 +42,83 @@ export function load() {
   return defaults();
 }
 export function save(state) { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* stockage plein ou bloqué */ } }
+
+// ---------------------------------------------------------------- sauvegarde / restauration
+export const THEMES = ['dark', 'red', 'eink'];
+export const UNIT_KEYS = ['clicks', 'mrad', 'moa', 'cm'];
+
+// Fichier de sauvegarde. La position GPS n'en fait pas partie : un fichier qu'on envoie ne doit pas dire où on tire.
+export function exportData(state) {
+  const { weather: w, ...rest } = state;
+  const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' } }));
+  return { app: 'balistique', v: 1, exportedAt: new Date().toISOString(), data };
+}
+
+const fin = (x, a, b) => typeof x === 'number' && Number.isFinite(x) && x >= a && x <= b;
+const str = (x, fb) => (typeof x === 'string' && x.trim() ? x : fb);
+
+// Valide et normalise un fichier importé (entrée non fiable) → état complet, ou lève une Error en français.
+export function sanitize(raw) {
+  const d = raw && raw.app === 'balistique' && raw.data ? raw.data : raw;
+  if (!d || typeof d !== 'object' || d.v !== 1 || !Array.isArray(d.profiles) || !d.profiles.length) throw new Error("Ce fichier n'est pas une sauvegarde de Balistique.");
+  const base = defaults(), ref = czProfile();
+  const POS = ['bc', 'v0', 'massG', 'diaMm', 'lenMm', 'twistIn', 'clickVal', 'sightCm', 'zeroDist', 'zeroP'];
+  const profiles = d.profiles.slice(0, 50).map((p, i) => {
+    if (!p || typeof p !== 'object') throw new Error(`Profil ${i + 1} illisible.`);
+    const q = { ...ref, ...p, id: str(p.id, uid()) };
+    for (const k of Object.keys(ref)) {
+      if (typeof ref[k] === 'number' && !fin(q[k], -1e4, 1e4)) throw new Error(`Profil « ${str(p.name, i + 1)} » : valeur invalide pour ${k}.`);
+      if (typeof ref[k] === 'string' && typeof q[k] !== 'string') q[k] = ref[k];
+    }
+    if (POS.some((k) => !(q[k] > 0))) throw new Error(`Profil « ${q.name} » : valeur nulle ou négative là où elle doit être positive.`);
+    if (!['G1', 'G7'].includes(q.bcModel) || !['mrad', 'moa'].includes(q.clickUnit) || !['FFP', 'SFP'].includes(q.focal)) throw new Error(`Profil « ${q.name} » : modèle de traînée, unité de clic ou plan focal inconnu.`);
+    q.sightOk = !!q.sightOk;
+    return q;
+  });
+  const folders = Array.isArray(d.folders) && d.folders.length ? d.folders.slice(0, 50).map((f, i) => {
+    if (!f || !Array.isArray(f.spots) || !f.spots.length) throw new Error(`Dossier ${i + 1} illisible.`);
+    return {
+      id: str(f.id, uid()), name: str(f.name, 'Dossier'),
+      spots: f.spots.slice(0, 50).map((s) => ({
+        id: str(s && s.id, uid()), name: str(s && s.name, 'Emplacement'),
+        targets: (Array.isArray(s && s.targets) ? s.targets : []).filter((t) => t && fin(t.dist, 1, 2000)).slice(0, 200)
+          .map((t) => ({ id: str(t.id, uid()), name: str(t.name, 'Cible'), dist: t.dist }))
+      }))
+    };
+  }) : base.folders;
+  const w = d.weather || {}, wx = { ...base.weather };
+  if (fin(w.T, -50, 60) && fin(w.P, 300, 1100) && fin(w.RH, 0, 100)) Object.assign(wx, { T: w.T, P: w.P, RH: w.RH });
+  wx.at = fin(w.at, 0, 4e12) ? w.at : Date.now();
+  const folder = folders.find((f) => f.id === d.folderId) || folders[0];
+  const wind = d.wind || {};
+  return {
+    ...base, v: 1, profiles, folders, weather: wx,                 // pas de ...d : seuls les champs connus passent
+    activeId: (profiles.find((p) => p.id === d.activeId) || profiles[0]).id,
+    folderId: folder.id, spotId: (folder.spots.find((s) => s.id === d.spotId) || folder.spots[0]).id,
+    wind: { speed: fin(wind.speed, 0, 40) ? wind.speed : 0, dir: fin(wind.dir, 0, 360) ? wind.dir % 360 : 0 },
+    azimuth: fin(d.azimuth, 0, 360) ? d.azimuth % 360 : null,
+    site: fin(d.site, -60, 60) ? d.site : 0, dist: fin(d.dist, 1, 2000) ? d.dist : base.dist,
+    unit: UNIT_KEYS.includes(d.unit) ? d.unit : base.unit, theme: THEMES.includes(d.theme) ? d.theme : base.theme,
+    presets: Array.isArray(d.presets) && d.presets.length && d.presets.every((x) => fin(x, 1, 2000)) ? d.presets.slice(0, 6) : base.presets,
+    table: {
+      from: fin(d.table && d.table.from, 1, 2000) ? d.table.from : base.table.from, to: fin(d.table && d.table.to, 1, 2000) ? d.table.to : base.table.to,
+      step: fin(d.table && d.table.step, 1, 500) ? d.table.step : base.table.step,
+      cols: Array.isArray(d.table && d.table.cols) && d.table.cols.length ? d.table.cols.filter((c) => typeof c === 'string').slice(0, 10) : base.table.cols
+    },
+    wake: d.wake !== false
+  };
+}
+
+// ---------------------------------------------------------------- réticule
+// Réglages du réticule propres à chaque profil (absents des anciens profils : valeurs par défaut).
+export function reticleOf(p) {
+  const r = p.reticle || {};
+  return {
+    style: ['ticks', 'dots', 'grid'].includes(r.style) ? r.style : 'ticks',
+    unit: ['mrad', 'moa'].includes(r.unit) ? r.unit : p.clickUnit,
+    mag: fin(r.mag, 1, 100) ? r.mag : null, magRef: fin(r.magRef, 1, 100) ? r.magRef : null
+  };
+}
 
 // Profil « terrain » → profil du moteur (unités SI).
 export function toEngine(p) {

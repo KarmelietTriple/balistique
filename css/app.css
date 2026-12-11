@@ -120,6 +120,7 @@ dialog form{display:flex;flex-direction:column;min-height:0}
 .fld small{font-size:12px;color:var(--mu);line-height:1.35}
 .grp{font-size:12px;font-weight:600;letter-spacing:.08em;color:var(--mu);margin-top:8px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.two>*{min-width:0}
 .err{color:var(--err);font-size:13px;min-height:0}
 .chk{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px}
 .chk input{width:24px;height:24px;margin:0;accent-color:var(--tx)}
@@ -134,9 +135,25 @@ dialog form{display:flex;flex-direction:column;min-height:0}
 .vals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .vals .fi{padding:0 10px;border-radius:12px}
 .vals .fi input{font-size:20px;font-weight:600;min-height:44px}
-.vals>label>span{font-size:12px;color:var(--mu)}
+.vals>label>span,.vals>div>span:first-child{font-size:12px;color:var(--mu)}
+.fi.ro{padding:0 10px;min-height:44px}
+.fi.ro b{flex:1;font-size:20px;font-weight:600}
 
+/* choix de la source météo (boutons radio) */
+button.opt{width:100%;background:none;border:0;padding:0;text-align:left;color:inherit}
+.rd{flex:none;width:22px;height:22px;border-radius:50%;border:2px solid var(--mu);position:relative}
+[aria-checked=true]>.rd{border-color:var(--tx)}
+[aria-checked=true]>.rd::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--tx)}
+.src>.btn{width:100%}
+.st{margin:0}
+
+/* réticule générique */
+.ret{background:var(--s2);border:1px solid var(--bd);border-radius:16px;display:flex;justify-content:center;padding:8px}
+.ret svg{width:100%;max-width:360px;height:auto;display:block}
+
+.wxv{font-size:17px;font-weight:500}
 @media (max-width:380px){
+  .wxv{font-size:15px}
   .mini{gap:8px}
   .mini .card{padding:10px;gap:8px}
   .mini svg{width:48px;height:48px}

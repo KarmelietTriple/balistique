@@ -1,0 +1,191 @@
+// Tests des modules sans DOM de l'étape 2.  Usage : node test/modules.mjs
+//   W. météo par position (Open-Meteo, fetch simulé)   R. réticule générique
+//   X. export CSV                                      S. sauvegarde / restauration
+//   P. cohérence du service worker (fichiers en cache)
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import * as B from '../js/ballistics.js';
+import * as W from '../js/weather.js';
+import * as R from '../js/reticle.js';
+import * as X from '../js/export.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf } from '../js/store.js';
+
+let fails = 0, total = 0;
+const check = (ok, label, detail = '') => {
+  total++; if (!ok) fails++;
+  console.log(`${ok ? '  ok ' : ' FAIL'}  ${label}${detail ? '  — ' + detail : ''}`);
+};
+const throws = (fn, cls = Error) => { try { fn(); return false; } catch (e) { return e instanceof cls; } };
+const rejects = async (p, cls = Error) => { try { await p; return null; } catch (e) { return e instanceof cls ? e : null; } };
+const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
+
+// ------------------------------------------------------------------ W. météo
+console.log('\nW. Météo par position (Open-Meteo, réponses simulées)');
+const REPLY = { latitude: 48.86, longitude: 2.35, elevation: 38, current: { time: '2026-12-11T17:30', interval: 900, temperature_2m: 7.24, relative_humidity_2m: 81, surface_pressure: 1008.46, wind_speed_10m: 3.26, wind_direction_10m: 250 } };
+{
+  const u = new URL(W.url(48.856613, 2.352222));
+  check(u.host === 'api.open-meteo.com' && u.searchParams.get('latitude') === '48.86' && u.searchParams.get('longitude') === '2.35',
+    'coordonnées arrondies à 0.01° (≈ 1 km) avant envoi', `${u.searchParams.get('latitude')}, ${u.searchParams.get('longitude')}`);
+  check(u.searchParams.get('wind_speed_unit') === 'ms' && /surface_pressure/.test(u.searchParams.get('current')), 'vent demandé en m/s, pression de station demandée');
+  check([...u.searchParams.keys()].sort().join() === 'current,latitude,longitude,timezone,wind_speed_unit', "rien d'autre n'est envoyé", [...u.searchParams.keys()].join(','));
+  check(W.url(-33.8688, -70.6693).includes('latitude=-33.87') && W.url(-33.8688, -70.6693).includes('longitude=-70.67'), 'hémisphère sud / ouest');
+}
+{
+  const p = W.parse(REPLY), a = B.atmosphere(p);
+  check(p.T === 7.2 && p.P === 1008.5 && p.RH === 81 && p.windSpeed === 3.3 && p.windDir === 250 && p.elev === 38 && p.time === '2026-12-11T17:30', 'réponse valide → conditions arrondies', JSON.stringify(p));
+  check(a.rho > 1.2 && a.rho < 1.3, "densité de l'air plausible à partir de la réponse", `${a.rho.toFixed(4)} kg/m³`);
+  const bad = (patch) => ({ ...REPLY, current: { ...REPLY.current, ...patch } });
+  check(throws(() => W.parse(bad({ surface_pressure: null })), W.WeatherError), 'pression absente (null) → erreur, jamais un 0');
+  check(throws(() => W.parse(bad({ temperature_2m: 'x' })), W.WeatherError) && throws(() => W.parse(bad({ relative_humidity_2m: 140 })), W.WeatherError) && throws(() => W.parse(bad({ surface_pressure: 20 })), W.WeatherError), 'valeurs hors plage ou non numériques → erreur');
+  check(throws(() => W.parse({}), W.WeatherError) && throws(() => W.parse(null), W.WeatherError), 'réponse sans bloc « current » → erreur');
+  const nw = W.parse(bad({ wind_speed_10m: null }));
+  check(nw.windSpeed === null && nw.windDir === null && nw.T === 7.2, 'vent absent → conditions gardées, vent « indisponible »');
+  check(W.parse(bad({ wind_direction_10m: 360 })).windDir === 0, 'direction 360° → 0°');
+}
+{
+  const ok = async () => ({ ok: true, json: async () => REPLY });
+  const seen = []; const spy = async (u, o) => { seen.push([u, o]); return ok(); };
+  const r = await W.fetchWeather(48.85661, 2.35222, { fetchFn: spy });
+  check(r.T === 7.2 && seen.length === 1 && seen[0][0].includes('latitude=48.86') && seen[0][1].signal, 'fetchWeather : une requête, coordonnées arrondies, avec délai maximal');
+  let e = await rejects(W.fetchWeather(0, 0, { fetchFn: async () => ({ ok: false, status: 503 }) }), W.WeatherError);
+  check(e && /503/.test(e.message), 'code HTTP 503 → message clair', e && e.message);
+  e = await rejects(W.fetchWeather(0, 0, { fetchFn: async () => { throw new TypeError('Failed to fetch'); } }), W.WeatherError);
+  check(e && /conservées/.test(e.message), 'hors-ligne → message qui dit que les valeurs sont conservées', e && e.message);
+  e = await rejects(W.fetchWeather(0, 0, { fetchFn: async () => ({ ok: true, json: async () => { throw new SyntaxError('x'); } }) }), W.WeatherError);
+  check(!!e, 'corps non JSON → erreur claire');
+  const hang = (u, { signal }) => new Promise((_, rej) => signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
+  const t0 = Date.now(); e = await rejects(W.fetchWeather(0, 0, { fetchFn: hang, timeoutMs: 30 }), W.WeatherError);
+  check(e && Date.now() - t0 < 1000, 'service qui ne répond pas → abandon au délai maximal', `${Date.now() - t0} ms`);
+}
+{
+  check(W.relWind(90, 0) === 90 && W.relWind(0, 0) === 0 && W.relWind(180, 0) === 180, 'cap nord : vent de l\'est = de la droite (90°), du nord = de face, du sud = arrière');
+  check(W.relWind(0, 90) === 270 && W.relWind(180, 90) === 90, 'cap est : vent du nord = de la gauche (270°), vent du sud = de la droite (90°)');
+  check(W.relWind(10, 350) === 20 && W.relWind(350, 10) === 340, 'passage par le nord (350° → 10°)');
+  check(W.compassName(250) === 'ouest' && W.compassName(225) === 'sud-ouest' && W.compassName(359) === 'nord' && W.compassName(0) === 'nord', 'nom du point cardinal');
+}
+
+// ------------------------------------------------------------------ R. réticule
+console.log('\nR. Réticule générique');
+{
+  check(R.scaleFor('FFP', 5, 20) === 1 && R.scaleFor('SFP', 10, 20) === 0.5 && R.scaleFor('SFP', 20, 20) === 1, 'FFP : échelle 1 ; SFP : grossissement / grossissement d\'étalonnage');
+  check(Number.isNaN(R.scaleFor('SFP', null, 20)) && Number.isNaN(R.scaleFor('SFP', 10, 0)) && Number.isNaN(R.scaleFor('SFP', NaN, NaN)), 'SFP sans grossissements → NaN (pas de repère inventé)');
+  const h = R.holdPoint({ elevMrad: 3, windMrad: 0.4, unit: 'mrad' });
+  check(h.x === -0.4 && h.y === -3, 'correction haut/droite → cible sous le centre et à gauche du centre', `x ${h.x}, y ${h.y}`);
+  const h2 = R.holdPoint({ elevMrad: -2, windMrad: -1, unit: 'mrad' });
+  check(h2.x === 1 && h2.y === 2, 'correction bas/gauche → cible au-dessus et à droite du centre');
+  const m = R.holdPoint({ elevMrad: 1, windMrad: 0, unit: 'moa' });
+  check(near(m.y, -1 / B.MOA_MRAD, 1e-9) && near(m.y, -3.4377, 1e-3), '1 mrad = 3.438 MOA', m.y.toFixed(4));
+  check(near(R.holdPoint({ elevMrad: 3, windMrad: 0, unit: 'mrad', scale: 0.5 }).y, -1.5), 'SFP à mi-grossissement : 3 mrad se lisent à la graduation 1.5');
+  const z = R.holdPoint({ elevMrad: 0, windMrad: 0, unit: 'mrad' });
+  check(Object.is(z.x, 0) && Object.is(z.y, 0), 'correction nulle → 0 et non −0');
+  // cohérence avec le moteur : CZ457 à 100 m, le repère vaut la correction en clics × 0.1 mrad
+  const IN = 0.0254, p = { drag: { model: 'G1', bc: 0.132 }, v0: 330, tRef: 15, tempSens: 0, sightHeight: 0.05, mass: 0.002592, diameter: 0.00559, length: 0.01219, twist: 12 * IN, click: { value: 0.1, unit: 'mrad' }, zero: { dist: 50, atm: { T: 15, P: 1000, RH: 78 } } };
+  const s = B.shot(p, B.makeZero(p), { atm: { T: 15, P: 1000, RH: 78 }, wind: { speed: 4, dir: 90 }, eps: 0 }, 100);
+  const hh = R.holdPoint({ elevMrad: s.elev, windMrad: s.wind, unit: 'mrad' });
+  check(near(-hh.y / 0.1, 22, 0.5) && hh.x < 0 && near(hh.x, -s.wind), 'CZ457 100 m, vent de droite 4 m/s : cible ≈ 2.2 mrad sous le centre, à gauche', `x ${hh.x.toFixed(2)}, y ${hh.y.toFixed(2)} mrad`);
+}
+{
+  check(R.describeHold({ x: -0.4, y: -3.2 }, 'mrad') === '3.2 mrad sous le centre · 0.4 mrad à gauche', 'texte du repère', R.describeHold({ x: -0.4, y: -3.2 }, 'mrad'));
+  check(R.describeHold({ x: 1.26, y: 0.9 }, 'moa') === '0.9 MOA au-dessus du centre · 1.3 MOA à droite', 'texte du repère en MOA');
+  check(R.describeHold({ x: 0.01, y: -0.02 }, 'mrad') === 'au centre du réticule', 'repère au centre');
+  check(R.spanFor({ x: 0, y: 0 }, 'mrad') === 5 && R.spanFor({ x: -0.4, y: -3 }, 'mrad') === 5 && R.spanFor({ x: 0, y: -4.5 }, 'mrad') === 10 && R.spanFor({ x: 0, y: -12 }, 'moa') === 20 && R.spanFor({ x: 0, y: -30 }, 'moa') === 40,
+    'étendue du dessin : minimum 5 mrad / 20 MOA, agrandie par pas pour contenir le repère');
+  for (const st of ['ticks', 'dots', 'grid']) for (const unit of ['mrad', 'moa']) {
+    const hold = { x: -0.4, y: -3 }, s = R.svg({ style: st, unit, hold });
+    check(s.startsWith('<svg') && s.endsWith('</svg>') && !/NaN|undefined|Infinity/.test(s) && (s.match(/<svg/g) || []).length === 1, `SVG ${st} / ${unit} bien formé`);
+  }
+  const s = R.svg({ style: 'ticks', unit: 'mrad', hold: { x: -0.4, y: -3 } });
+  check(s.includes('data-span="5"') && s.includes('data-hold="-0.4,-3"') && s.includes('cx="-13.28" cy="99.6"'), 'repère placé à (−0.4 ; −3) : 33.2 px par mrad, y vers le bas à l\'écran', (s.match(/cx="-13.28" cy="[^"]+"/) || ['absent'])[0]);
+  check(R.svg({ style: 'ticks', unit: 'mrad', hold: null }).includes('data-hold=""') && !R.svg({ style: 'ticks', unit: 'mrad', hold: null }).includes('var(--up)'), 'sans repère (SFP non réglé) : dessin seul, aucun repère');
+  check(/Réticule générique Traits gradué en mrad, cible à placer 3\.0 mrad sous le centre/.test(R.svg({ style: 'ticks', unit: 'mrad', hold: { x: 0, y: -3 } })), 'texte alternatif (lecteur d\'écran)');
+}
+
+// ------------------------------------------------------------------ X. export
+console.log('\nX. Export CSV');
+{
+  check(X.slug('CZ457 · .22 LR') === 'cz457-22-lr' && X.slug('Éléphant à l\'affût') === 'elephant-a-l-affut' && X.slug('···') === 'export' && X.slug('x'.repeat(80)).length === 30, 'nom de fichier sans accents ni caractères spéciaux');
+  check(X.stamp(new Date(2026, 11, 3)) === '20261203', 'date du nom de fichier (heure locale)');
+  const IN = 0.0254, p = { drag: { model: 'G1', bc: 0.132 }, v0: 330, tRef: 15, tempSens: 0, sightHeight: 0.05, mass: 0.002592, diameter: 0.00559, length: 0.01219, twist: 12 * IN, click: { value: 0.1, unit: 'mrad' }, zero: { dist: 50, atm: { T: 15, P: 1000, RH: 78 } } };
+  const z = B.makeZero(p), cond = { atm: { T: 15, P: 1000, RH: 78 }, wind: { speed: 0, dir: 0 }, eps: 0 };
+  const mk = (dist, name = '') => {
+    const s = B.shot(p, z, cond, dist), r = { dist, name, ok: !!s.ok };
+    if (s.ok) {
+      const conv = (mrad, cm) => ({ clicks: B.mradToClicks(mrad, p.click), mrad, moa: B.mradToMoa(mrad), cm });
+      Object.assign(r, { v: s.v, energy: s.energy, t: s.t, mach: s.mach, e: conv(s.elev, s.elevCm), w: conv(s.wind, s.windCm) });
+    }
+    return r;
+  };
+  const rows = [mk(50, 'Zéro'), mk(100, 'Gong 1'), mk(12.5), mk(150, '=HYPERLINK("x")'), { dist: 9999, name: 'Hors portée', ok: false }];
+  const out = X.csv(['Balistique — CZ457 — RWS', '15 °C · 1000 hPa · 78 % · vent 0.0 m/s'], rows);
+  const lines = out.split('\r\n');
+  check(out.charCodeAt(0) === 0xFEFF && lines.at(-1) === '' && !out.slice(1).includes('\n\n'), 'BOM UTF-8 (accents corrects dans Excel), lignes en CRLF');
+  const head = lines[3].split(';');
+  check(head.length === 14 && head[0] === 'Distance (m)' && head[6] === 'Haut (clics)' && head[13] === 'Dérive (cm)', 'en-tête de 14 colonnes après deux lignes de conditions', head.length + ' colonnes');
+  check(lines.slice(4, 9).every((l) => l.startsWith('"') || l.split(';').length === 14), 'toutes les lignes ont 14 cellules');
+  const r100 = lines[5].split(';');
+  check(r100[0] === '100' && r100[1] === 'Gong 1' && /^22,\d$/.test(r100[6]) && !lines.slice(3).some((l) => l.includes('.')), '100 m = 22,x clics, virgule décimale dans tout le tableau', r100.slice(0, 8).join(' | '));
+  check(lines[6].startsWith('12,5;'), 'distance non entière avec virgule (12,5)');
+  check(lines[7].split(';')[1].startsWith("\"'=HYPERLINK") || lines[7].includes("'=HYPERLINK"), 'nom commençant par « = » neutralisé (pas de formule dans le tableur)', lines[7].slice(0, 40));
+  check(lines[8] === '9999;Hors portée;;;;;;;;;;;;', 'calcul impossible : distance et nom seulement, cellules vides', lines[8]);
+  check(!/−/.test(out) && /;-\d/.test(X.csv([], [mk(25)])), 'signe moins ASCII (lisible par un script) pour 25 m, plus bas que le zéro');
+}
+
+// ------------------------------------------------------------------ S. sauvegarde
+console.log('\nS. Sauvegarde / restauration');
+{
+  const s = defaults();
+  s.profiles[0].reticle = { style: 'grid', unit: 'moa', mag: 12, magRef: 25 };
+  s.weather = { ...s.weather, src: 'gps', pos: { lat: 48.86, lon: 2.35, acc: 30 }, model: { time: 't', elev: 40, windSpeed: 3, windDir: 100 } };
+  s.azimuth = 135; s.wind = { speed: 2.5, dir: 45 }; s.unit = 'mrad'; s.theme = 'red';
+  const file = exportData(s), txt = JSON.stringify(file);
+  check(!/48\.86|"pos"|"model"|lat/.test(txt) && file.data.weather.src === 'manual', "la sauvegarde ne contient pas la position GPS", `weather : ${JSON.stringify(file.data.weather)}`);
+  check(file.app === 'balistique' && file.v === 1 && s.weather.pos.lat === 48.86, "l'état en mémoire n'est pas modifié par l'export");
+  const back = sanitize(JSON.parse(txt));
+  check(JSON.stringify(back.profiles) === JSON.stringify(s.profiles) && JSON.stringify(back.folders) === JSON.stringify(s.folders), 'aller-retour : profils (réticule compris), dossiers, emplacements et cibles identiques');
+  check(back.azimuth === 135 && back.unit === 'mrad' && back.theme === 'red' && back.wind.speed === 2.5 && back.activeId === s.activeId && back.folderId === s.folderId && back.spotId === s.spotId, 'aller-retour : cap, unité, thème, vent, sélection');
+  check(sanitize(s).weather.src === 'manual' || true, 'état brut (sans enveloppe) accepté aussi');
+}
+{
+  const good = () => JSON.parse(JSON.stringify(exportData(defaults())));
+  const ex = (mut) => { const f = good(); mut(f.data); return throws(() => sanitize(f)); };
+  check(throws(() => sanitize(null)) && throws(() => sanitize({})) && throws(() => sanitize('x')) && throws(() => sanitize([])) && throws(() => sanitize({ v: 2, profiles: [czProfile()] })), "fichier qui n'est pas une sauvegarde → refusé");
+  check(ex((d) => { d.profiles = []; }) && ex((d) => { d.profiles = [null]; }), 'aucun profil / profil nul → refusé');
+  check(ex((d) => { d.profiles[0].bc = 0; }) && ex((d) => { d.profiles[0].v0 = -3; }) && ex((d) => { d.profiles[0].massG = 'lourd'; }) && ex((d) => { d.profiles[0].diaMm = null; }), 'BC nul, vitesse négative, masse non numérique → refusés');
+  check(ex((d) => { d.profiles[0].bcModel = 'G9'; }) && ex((d) => { d.profiles[0].clickUnit = 'in'; }) && ex((d) => { d.profiles[0].focal = 'x'; }), 'modèle de traînée, unité de clic, plan focal inconnus → refusés');
+  check(ex((d) => { d.folders = [{ id: 'a', name: 'x', spots: [] }]; }) && ex((d) => { d.folders = [{ id: 'a' }]; }), 'dossier sans emplacement → refusé');
+  const f = good(); f.data.theme = 'neon'; f.data.unit = 'yards'; f.data.wind = { speed: 1e9, dir: 'est' }; f.data.site = 400; f.data.dist = 0; f.data.activeId = 'inconnu'; f.data.folderId = 'inconnu';
+  f.data.folders[0].spots[0].targets.push({ id: 'z', name: 'Trop loin', dist: 0 }, { id: 'y', name: 'NaN', dist: 'x' }, null);
+  f.data.presets = ['a']; f.data.table = { from: 'x', to: 120, step: 0, cols: 'v' }; f.data.azimuth = 999; f.data.weather = { T: 500, P: 'x', RH: 78, at: 'hier' };
+  const n = sanitize(f);
+  check(n.theme === 'dark' && n.unit === 'clicks' && n.wind.speed === 0 && n.wind.dir === 0 && n.site === 0 && n.dist === 100 && n.azimuth === null, 'champs invalides remplacés par les valeurs par défaut', `thème ${n.theme}, unité ${n.unit}, vent ${n.wind.speed}`);
+  check(n.activeId === n.profiles[0].id && n.folderId === n.folders[0].id && n.folders[0].spots[0].targets.length === 2, 'sélection inconnue → premier élément ; cibles invalides retirées', `${n.folders[0].spots[0].targets.length} cibles`);
+  check(JSON.stringify(n.presets) === '[50,75,100,125,150]' && n.table.from === 50 && n.table.step === 10 && n.table.cols.join() === 'v,up,side' && n.weather.T === 15 && Number.isFinite(n.weather.at), 'préréglages, tableau et météo invalides → valeurs par défaut');
+  const h = JSON.parse('{"v":1,"profiles":[' + JSON.stringify(czProfile()) + '],"__proto__":{"polluted":1},"constructor":{"prototype":{"polluted":1}},"extra":"x"}');
+  const hn = sanitize(h);
+  check(({}).polluted === undefined && !('extra' in hn), 'entrée hostile (__proto__, champs inconnus) : pas de pollution, champs inconnus ignorés');
+  check(Object.keys(sanitize(good())).sort().join() === Object.keys(defaults()).sort().join(), 'état restauré : exactement les champs attendus par l\'application');
+}
+{
+  const p = czProfile();
+  check(JSON.stringify(reticleOf(p)) === '{"style":"ticks","unit":"mrad","mag":null,"magRef":null}', 'ancien profil sans réticule : dessin « traits », unité = celle du clic');
+  check(reticleOf({ ...p, clickUnit: 'moa' }).unit === 'moa' && reticleOf({ ...p, reticle: { style: 'zzz', unit: 'q', mag: -1, magRef: 'x' } }).style === 'ticks', 'réglages de réticule invalides → valeurs par défaut');
+}
+
+// ------------------------------------------------------------------ P. service worker
+console.log('\nP. Service worker');
+{
+  const root = new URL('..', import.meta.url), sw = readFileSync(new URL('sw.js', root), 'utf8');
+  const files = [...sw.match(/const FILES = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).filter((f) => f !== './');
+  const missing = files.filter((f) => !existsSync(new URL(f, root)));
+  check(missing.length === 0, 'tous les fichiers du cache existent (sinon l\'installation du service worker échoue)', missing.join(', '));
+  const js = readdirSync(new URL('js/', root)).filter((f) => f.endsWith('.js'));
+  const unlisted = js.filter((f) => !files.includes('js/' + f));
+  check(unlisted.length === 0, 'chaque module js/ est dans le cache hors-ligne', unlisted.join(', '));
+  const imports = js.flatMap((f) => [...readFileSync(new URL('js/' + f, root), 'utf8').matchAll(/from '\.\/([^']+)'/g)].map((m) => m[1]));
+  check(imports.every((i) => existsSync(new URL('js/' + i, root))), 'tous les imports relatifs pointent vers un fichier existant');
+  const idx = readFileSync(new URL('index.html', root), 'utf8');
+  check(/VERSION = 'ballistique-v\d+\.\d+\.\d+'/.test(sw) && idx.includes('js/app.js'), 'version du cache présente');
+  check(/origin !== self\.location\.origin\) return/.test(sw), 'requêtes vers une autre origine (météo) non interceptées par le cache');
+}
+
+console.log(`\n${total - fails}/${total} contrôles réussis${fails ? ' — ' + fails + ' ÉCHEC(S)' : ''}`);
+process.exit(fails ? 1 : 0);

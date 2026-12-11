@@ -3,17 +3,50 @@
 Application web installable, en français, pour Chrome sur Android. Aucune dépendance, aucune étape de
 build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne hors-ligne une fois installée.
 
-## État : étape 1 sur 3
+## État : étape 2 sur 3
 
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Moteur G1/G7 validé sur les références Strelok ; écrans Tir, Cibles, Tableau ; profils ; vent ; angle de site ; thèmes sombre / rouge / e-ink | **faite** |
-| 2 | Météo par position, export, réticule générique | à faire |
+| 2 | Météo par position, export (PNG, CSV, sauvegarde), réticule générique | **faite** |
 | 3 | Bluetooth (Kestrel), Coriolis, dérive gyroscopique, multi-BC / courbe de traînée perso | à faire |
-| 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer, après l'étape 2 |
+| 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer (l'étape 2 est faite : l'export est prêt) |
 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
 conditions du zéro distinctes des conditions de tir, facteur de stabilité de Miller.
+
+## Étape 2 — ce qui a été fait
+
+**Météo par position** (écran Météo → « Ma position »).
+* Demande la position de l'appareil, puis interroge [Open-Meteo](https://open-meteo.com) (gratuit, sans clé ni compte) :
+  température, humidité, **pression de station** (pas ramenée au niveau de la mer) et vent à 10 m.
+* Confidentialité : seules les coordonnées, **arrondies à 0.01° (≈ 1 km)**, partent vers `api.open-meteo.com`, et seulement quand tu
+  choisis « Ma position » ou que tu appuies sur « Actualiser » (ou à l'ouverture, voir plus bas). Rien d'autre ne sort de l'appareil.
+* Un échec (hors-ligne, position refusée, service en panne) ne change **ni la source ni les valeurs** : on garde les dernières valeurs
+  avec leur âge (point orange au-delà de 60 min sur l'écran Tir) et un message explique quoi faire.
+* Actualisation automatique à l'ouverture (ou au retour dans l'application) seulement si « Ma position » est la source, si les données ont
+  plus de 30 min **et** si la position est déjà autorisée : jamais de demande d'autorisation par surprise.
+* Le **vent du modèle n'est jamais appliqué tout seul** (maille de plusieurs km, vent à 10 m). Si tu saisis le cap de tir (° depuis le nord),
+  « Appliquer au vent » le convertit dans le repère du calculateur (0° = de face, 90° = de la droite).
+* « Saisie manuelle » reprend les valeurs du modèle pour les corriger. Le Kestrel reste l'étape 3.
+
+**Export** (écran Tableau → Exporter ; écran Plus → Sauvegarde et restauration).
+* **Image PNG** du tableau : fond blanc, texte noir (à imprimer ou coller sur la crosse), mêmes colonnes et même unité que l'écran,
+  conditions et avertissement « hauteur de lunette non confirmée » inclus.
+* **CSV** : toutes les colonnes et toutes les unités ; séparateur « ; », virgule décimale, BOM UTF-8 (s'ouvre tel quel dans Excel ou
+  Sheets en français) ; deux lignes de conditions avant l'en-tête.
+* **Sauvegarde JSON** de tous les profils, cibles et réglages, et **restauration** (le fichier est validé ; rien n'est remplacé s'il est
+  invalide ; la restauration demande un appui sur « Remplacer mes données »). La position GPS n'est pas dans le fichier.
+* Mécanisme commun (`deliver()` dans `js/export.js`) : « Partager » (feuille de partage d'Android) quand le navigateur sait partager des
+  fichiers, « Télécharger » toujours. L'étape 4 l'utilisera pour l'export de ses images.
+
+**Réticule générique** (écran Tir → « Réticule »).
+* Pas de réticule du commerce (aucune copie) : trois dessins génériques (traits, points type mil-dot, grille), gradués en mrad ou en MOA.
+* Il montre **où poser la cible dans le réticule** pour tenir la correction : sous le centre pour monter, à gauche du centre pour
+  une correction à droite (vent de droite). Le texte donne les mêmes valeurs en toutes lettres.
+* FFP : valable à tous les grossissements. SFP : le réticule n'est juste qu'à son grossissement d'étalonnage ; on saisit le grossissement
+  actuel et celui d'étalonnage, la lecture est mise à l'échelle, et **sans ces deux valeurs aucun repère n'est affiché**.
+* Réglages enregistrés par profil. Aucun onglet ajouté (la barre reste à 5 onglets jusqu'à l'étape 4).
 
 ## Étape 4 (à cadrer) — onglet « Terrain » : croquis du champ de tir depuis une photo
 
@@ -32,7 +65,7 @@ hauteur) avec la position, la distance et le dénivelé de chaque cible.
    distance horizontale D·cos(site), dénivelé D·sin(site).
 4. Sorties : vue de dessus (tireur en bas, arcs de distance, nord magnétique), profil (distance en abscisse, hauteur
    relative en ordonnée, échelle verticale exagérée et indiquée), photo annotée (nom, distance, dénivelé).
-   Export PNG par le mécanisme de l'étape 2.
+   Export PNG par `deliver()` de `js/export.js` (étape 2).
 5. Liens avec le calculateur : un relevé est rattaché à un Emplacement / Dossier de l'écran Cibles ; l'angle de site
    d'une cible peut alimenter son calcul (case « utiliser l'angle du croquis », désactivée par défaut).
 
@@ -64,13 +97,15 @@ Netlify, Cloudflare Pages ou n'importe quel hébergement statique conviennent de
 
 **Mise à jour.** Les fichiers sont mis en cache pour le hors-ligne. Après toute modification, change
 `VERSION` en tête de `sw.js` (par exemple `ballistique-v1.0.1`), sinon le téléphone garde l'ancienne version.
-Les profils, cibles et réglages sont enregistrés dans le navigateur du téléphone (pas de compte, rien n'est envoyé).
+Les profils, cibles et réglages sont enregistrés dans le navigateur du téléphone (pas de compte). Hors météo « Ma position »
+(coordonnées arrondies envoyées à Open-Meteo, voir l'étape 2), rien n'est envoyé. Pense à la sauvegarde JSON avant de changer de téléphone.
 
 ## Essayer en local
 
 ```
 python3 -m http.server 8080        # puis ouvrir http://localhost:8080
-npm test                           # ou : node test/validate.mjs
+npm test                           # moteur + modules de l'étape 2 (sans réseau, sans dépendance)
+npm run test:e2e                   # parcours complet dans Chromium (nécessite Playwright, sinon ignoré)
 ```
 
 ## Validation du moteur
@@ -85,6 +120,13 @@ npm test                           # ou : node test/validate.mjs
   vent à 90° et 45°, angle de site. Écarts maximaux : vitesse ≤ 0.06 % (0.4 % en tir incliné, voir plus bas), hauteur ≤ 0.014 MOA (0.18 MOA à 1000 m
   avec vent oblique, soit 0.3 % de la correction), effet du vent ≤ 0.02 MOA.
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
+
+`node test/modules.mjs` (73 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
+(aller-retour, fichiers invalides ou hostiles) et cohérence du cache hors-ligne.
+
+`node test/e2e.mjs` (75 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
+échecs, hors-ligne avec le service worker, partage simulé, petits écrans (320 px). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.
@@ -109,6 +151,10 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
 * Dérive gyroscopique et Coriolis absents (étape 3) : la dérive affichée vient du vent seul.
 * Le Bluetooth n'est pas testable sans l'appareil ; la mesure d'angle de site par capteur n'a pas pu être
   testée hors du téléphone (saisie manuelle possible ; bouton « ± signe » si le sens est inversé).
+* La réponse réelle d'Open-Meteo n'a pas pu être testée depuis l'environnement de développement (réseau restreint) : la requête et le
+  format suivent la documentation du service et sont testés avec des réponses simulées. À vérifier une fois sur le téléphone.
+* Feuille de partage, GPS et choix de fichier : seul le comportement du navigateur de bureau a pu être vérifié (partage simulé).
+* Le vent du modèle est indicatif ; la pression du modèle correspond à l'altitude du modèle (affichée), pas forcément à la tienne.
 * Vérifier les corrections au tir réel avant tout usage sérieux.
 
 ## Structure
@@ -118,8 +164,11 @@ index.html  manifest.webmanifest  sw.js
 css/app.css            thèmes et mise en page
 js/ballistics.js       moteur (atmosphère, traînée G1/G7, RK4 3D, zéro, tir, stabilité) — sans DOM
 js/drag-tables.js      tables G1 et G7
-js/store.js            profils, état, sauvegarde locale
+js/store.js            profils, état, sauvegarde locale, import validé d'une sauvegarde
+js/weather.js          météo par position (Open-Meteo, vent → repère du tireur) — sans DOM
+js/reticle.js          réticule générique (point de visée, SVG) — sans DOM
+js/export.js           CSV, image PNG, livraison du fichier (partage ou téléchargement)
 js/app.js              interface (5 écrans, feuilles de saisie)
 fonts/  icons/         IBM Plex en local (hors-ligne), icônes
-test/                  validation du moteur
+test/                  validate.mjs (moteur), modules.mjs (étape 2), e2e.mjs (navigateur)
 ```
