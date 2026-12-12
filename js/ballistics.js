@@ -39,10 +39,19 @@ function interp(M, C) {
 // drag = { model:'G1'|'G7', bc }  (bc en lb/in²) ou, en multi-BC, { model, bands:[{ v, bc }, …] } :
 // le BC d'un palier vaut pour une vitesse ≥ son seuil v (m/s), jusqu'au seuil du palier suivant ; sous le plus bas
 // seuil, le palier le plus bas continue de s'appliquer. Un seul palier = un BC constant.
-export function makeDrag(drag) {
+// Ou une courbe personnalisée { curve:[[mach, cd], …] } (Mach croissants) : Cd RÉEL de la balle, rapporté à sa section π·d²/4
+// (mesure radar Doppler, par exemple). Elle n'a pas de BC : la formule prend la densité sectionnelle m/d² du profil (profile),
+// c'est-à-dire un facteur de forme de 1. Interpolation linéaire ; hors de la table, le Cd de l'extrémité est repris. Elle
+// prime sur le BC et sur les paliers.
+export function makeDrag(drag, profile) {
+  const kOf = (bc) => (Math.PI / 8) / (bc * LB_IN2);
+  if (drag.curve && drag.curve.length) {
+    const cdc = interp(drag.curve.map(r => r[0]), drag.curve.map(r => r[1]));
+    const k0 = kOf(sectionalDensity(profile.mass, profile.diameter));
+    return (mach) => k0 * cdc(mach);
+  }
   const table = drag.model === 'G7' ? G7 : G1;
   const cd = interp(table.map(r => r[0]), table.map(r => r[1]));
-  const kOf = (bc) => (Math.PI / 8) / (bc * LB_IN2);
   const bands = Array.isArray(drag.bands) && drag.bands.length ? drag.bands.slice().sort((a, b) => a.v - b.v) : null;
   if (!bands) { const k0 = kOf(drag.bc); return (mach) => k0 * cd(mach); }
   const ks = bands.map((b) => kOf(b.bc));
@@ -52,6 +61,9 @@ export function makeDrag(drag) {
     return ks[i] * cd(mach);
   };
 }
+
+// Densité sectionnelle m/d² en lb/in² (l'unité du BC) : le BC d'une balle dont la traînée serait exactement celle du projectile de référence.
+export const sectionalDensity = (mass, diameter) => mass / (diameter * diameter) / LB_IN2;
 
 // ---------------------------------------------------------------- Coriolis
 // Vecteur rotation de la Terre dans le repère du tireur (x = vers la cible, y = haut, z = droite), en rad/s.
@@ -125,7 +137,7 @@ function solve(f, lo, hi) {
 }
 
 // ---------------------------------------------------------------- profil
-// profile = { drag:{model,bc} ou {model,bands:[{v,bc}]}, v0, tRef, tempSens, sightHeight(m), mass(kg), diameter(m), length(m),
+// profile = { drag:{model,bc} ou {model,bands:[{v,bc}]} ou {curve:[[mach,cd]]}, v0, tRef, tempSens, sightHeight(m), mass(kg), diameter(m), length(m),
 //             twist(m par tour), spin(+1 rayures à droite, −1 à gauche, absent ou 0 : pas de dérive gyroscopique),
 //             click:{value, unit:'mrad'|'moa'}, zero:{ dist, atm:{T,P,RH} } }
 export function v0At(profile, T) {
@@ -137,7 +149,7 @@ export function envFor(profile, atm, wind, coriolis) {
   const a = atmosphere(atm);
   const cor = coriolis && Number.isFinite(coriolis.lat) && Number.isFinite(coriolis.az);
   return {
-    kd: makeDrag(profile.drag), rho: a.rho, c: a.c,
+    kd: makeDrag(profile.drag, profile), rho: a.rho, c: a.c,
     v0: v0At(profile, atm.T), wx: wind ? wind.x : 0, wz: wind ? wind.z : 0,
     om: cor ? coriolisOmega(coriolis.lat, coriolis.az) : null
   };

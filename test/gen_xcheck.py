@@ -54,13 +54,17 @@ for c in cases:
 #                        (deux nœuds à 1e-4 Mach) → le même modèle physique que le moteur JS, intégré par la bibliothèque ;
 #   « natif »          : DragModelMultiBC de la bibliothèque, qui n'évalue le BC qu'aux nœuds de la table (pas de 0.05 Mach) :
 #                        l'échelon est donc lissé sur ≈ 17 m/s, d'où un écart un peu plus grand (corroboration, pas référence).
-def run3(name, table, bc, v0, mass_g, d_mm, l_mm, twist_in, h_cm, zero_m, T, P, RH, dists, lat=None, az=None, wind=None, bands=None, mode='step'):
+def run3(name, table, bc, v0, mass_g, d_mm, l_mm, twist_in, h_cm, zero_m, T, P, RH, dists, lat=None, az=None, wind=None, bands=None, mode='step', curve=None):
     atmo = Atmo(altitude=Distance.Meter(0), pressure=Pressure.hPa(P), temperature=Temperature.Celsius(T), humidity=RH,
                 powder_t=Temperature.Celsius(T))
     geo = dict(weight=Weight.Gram(mass_g), diameter=Distance.Millimeter(d_mm), length=Distance.Millimeter(l_mm))
     steps = sorted(bands, key=lambda b: b[1]) if bands else None     # [(BC, seuil_mach)] ; le BC vaut au-dessus de son seuil
     bc_at = lambda m: next(b for b, t in reversed(steps) if m >= t) if m >= steps[1][1] or len(steps) < 2 else steps[0][0]
-    if bands and mode == 'native':
+    if curve:                                                      # Cd réel : BC = densité sectionnelle (facteur de forme 1)
+        from py_ballisticcalc.drag_model import sectional_density
+        sd = sectional_density(Weight.Gram(mass_g) >> Weight.Grain, Distance.Millimeter(d_mm) >> Distance.Inch)
+        dm = DragModel(sd, [dict(Mach=m, CD=cd) for m, cd in curve], **geo)
+    elif bands and mode == 'native':
         eps = 1e-6
         pts = [BCPoint(steps[0][0], Mach=steps[1][1] - eps)]       # le palier le plus bas vaut jusqu'au seuil du suivant
         for i in range(1, len(steps)):
@@ -96,9 +100,22 @@ def run3(name, table, bc, v0, mass_g, d_mm, l_mm, twist_in, h_cm, zero_m, T, P, 
         if d in dists and d > 0:
             rows.append(dict(D=d, v=t.velocity >> Velocity.MPS, t=t.time, moa=-(t.drop_angle >> Angular.MOA),
                              wind_moa=-(t.windage_angle >> Angular.MOA)))
-    return dict(name=name, drag=('G1' if table is TableG1 else 'G7'), bc=bc, v0=v0, mass_g=mass_g, d_mm=d_mm, l_mm=l_mm,
-                twist_in=twist_in, h_cm=h_cm, zero_m=zero_m, T=T, P=P, RH=RH, wind=wind, lat=lat, az=az, bands=bands, native=(mode == 'native'), rows=rows)
+    out = dict(name=name, drag=('G1' if table is TableG1 else 'G7'), bc=bc, v0=v0, mass_g=mass_g, d_mm=d_mm, l_mm=l_mm,
+               twist_in=twist_in, h_cm=h_cm, zero_m=zero_m, T=T, P=P, RH=RH, wind=wind, lat=lat, az=az, bands=bands, native=(mode == 'native'), rows=rows)
+    if curve: out['curve'] = curve                                 # (absent des anciens cas : leur fichier reste identique)
+    return out
 
+# Courbes de traînée personnalisées (Cd réels) : le Cd du G7 multiplié par un facteur de forme qui dépend du Mach (pas un simple
+# BC : la forme de la courbe diffère du G7), puis arrondi à 4 décimales comme dans une table réelle. Valeurs figées dans le JSON.
+def g7_cd(m):
+    pts = [(r['Mach'], r['CD']) for r in TableG7]
+    for (m0, c0), (m1, c1) in zip(pts, pts[1:]):
+        if m0 <= m <= m1: return c0 + (c1 - c0) * (m - m0) / (m1 - m0)
+    return pts[-1][1]
+import math
+form = lambda m: 0.93 + 0.07 * math.exp(-((m - 1.05) / 0.35) ** 2)
+CURVE_FINE = [(round(0.3 + 0.05 * i, 2), round(g7_cd(0.3 + 0.05 * i) * form(0.3 + 0.05 * i), 4)) for i in range(0, 55)]     # Mach 0.30 à 3.00
+CURVE_COARSE = [(round(0.4 + 0.1 * i, 2), round(g7_cd(0.4 + 0.1 * i) * form(0.4 + 0.1 * i), 4)) for i in range(0, 23)]      # Mach 0.4 à 2.6
 A308 = (TableG7, 0.218, 800, 10.89, 7.82, 31.0, 11, 4.0, 100, 15, 1013.25, 0)
 cases3 = [
   run3('308 G7 sans Coriolis (rayure a droite)', *A308, D308),
@@ -119,6 +136,9 @@ cases3 = [
        bands=[(0.52, 2.2), (0.50, 1.8), (0.46, 0.5)], mode='native'),
   run3('multi-BC + Coriolis + vent (escalier exact)', TableG7, 0.218, 800, 10.89, 7.82, 31.0, 11, 4.0, 100, 15, 1013.25, 0, D308,
        lat=48, az=70, wind=(4, 120), bands=[(0.225, 2.2), (0.215, 1.8), (0.205, 0.5)]),
+  run3('courbe perso (0.05 Mach, forme variable) .308', TableG7, 0.218, 800, 10.89, 7.82, 31.0, 11, 4.0, 100, 15, 1013.25, 0, D308, curve=CURVE_FINE),
+  run3('courbe perso grossiere (0.1 Mach) 6.5', TableG7, 0.218, 850, 9.07, 6.72, 33.0, 8, 4.5, 100, 15, 1013.25, 0, D308, curve=CURVE_COARSE),
+  run3('courbe perso + Coriolis + vent', TableG7, 0.218, 800, 10.89, 7.82, 31.0, 11, 4.0, 100, 15, 1013.25, 0, D308, lat=48, az=70, wind=(4, 120), curve=CURVE_FINE),
 ]
 with open('xcheck-step3.json', 'w') as fh:
     json.dump(cases3, fh, indent=1)

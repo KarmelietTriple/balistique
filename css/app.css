@@ -139,6 +139,7 @@ dialog form{display:flex;flex-direction:column;min-height:0}
 .fi:focus-within{border-color:var(--tx)}
 .fi input,.fi select{flex:1;min-width:0;min-height:48px;background:transparent;border:0;outline:0;font-size:17px;font-family:'IBM Plex Mono',monospace}
 .fi select{font-family:inherit;appearance:none}
+.fi textarea{flex:1;min-width:0;min-height:120px;padding:10px 0;background:transparent;border:0;outline:0;color:inherit;resize:vertical;font-size:14px;line-height:1.45;font-family:'IBM Plex Mono',monospace}
 .fi select option{background:#222;color:#fff}
 .fi i{font-style:normal;font-size:13px;color:var(--mu)}
 .fld small{font-size:12px;color:var(--mu);line-height:1.35}

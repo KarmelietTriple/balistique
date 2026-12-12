@@ -8,7 +8,7 @@ import * as B from '../js/ballistics.js';
 import * as W from '../js/weather.js';
 import * as R from '../js/reticle.js';
 import * as X from '../js/export.js';
-import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, THEMES, THEME_META } from '../js/store.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, parseCurve, checkCurve, curveOf, curveInfo, MIN_CURVE, MAX_CURVE, THEMES, THEME_META } from '../js/store.js';
 
 let fails = 0, total = 0;
 const check = (ok, label, detail = '') => {
@@ -219,6 +219,70 @@ console.log('\nE. Étape 3 : dérive gyroscopique, paliers de BC, Coriolis');
   const h = (c) => ok((d) => { d.coriolis = c; }).coriolis;
   check(JSON.stringify([h('x'), h({ on: 'true', lat: 'x' }), h({ on: true, lat: 123 }), h(null)]) === JSON.stringify([{ on: false, lat: null }, { on: false, lat: null }, { on: true, lat: null }, { on: false, lat: null }]), 'réglage Coriolis invalide dans un fichier → valeurs par défaut');
   check(Object.keys(sanitize(good())).sort().join() === Object.keys(defaults()).sort().join() && throws(() => checkBands(5, 'x')), 'état restauré : toujours exactement les champs attendus');
+}
+
+// ------------------------------------------------------------------ F. courbe de traînée personnalisée
+console.log('\nF. Courbe de traînée personnalisée');
+{
+  const cz = czProfile(), pts = (m) => m.map(([a, b]) => ({ m: a, cd: b }));
+  const five = [[0.5, 0.15], [0.9, 0.17], [1, 0.4], [1.5, 0.38], [2, 0.33]];
+  check(Array.isArray(cz.dragCurve) && cz.dragCurve.length === 0 && curveOf(cz).length === 0 && toEngine(cz).drag.curve === undefined && toEngine(cz).drag.bc === 0.132,
+    'par défaut : pas de courbe, le moteur reçoit le BC comme avant');
+  const txt = (rows) => rows.map(([a, b]) => `${a} ${b}`).join('\n');
+  check(JSON.stringify(parseCurve(txt(five))) === JSON.stringify(pts(five)), 'lecture : une paire « Mach Cd » par ligne');
+  // formats acceptés
+  const same = (t) => JSON.stringify(parseCurve(t)) === JSON.stringify(pts(five));
+  check(same('0.5;0.15\n0.9;0.17\n1;0.4\n1.5;0.38\n2;0.33') && same('0,5;0,15\n0,9;0,17\n1;0,4\n1,5;0,38\n2;0,33') && same('0.5\t0.15\n0.9\t0.17\n1\t0.4\n1.5\t0.38\n2\t0.33'),
+    'lecture : séparateurs « ; » et tabulation, décimale « , » ou « . »');
+  check(same('0.5,0.15\n0.9,0.17\n1,0.4\n1.5,0.38\n2,0.33') && same('0.5, 0.15\n0.9, 0.17\n1, 0.4\n1.5, 0.38\n2, 0.33') && same('  0.5   0.15  \r\n0.9 0.17\r\n1 0.4\r\n1.5 0.38\r\n2 0.33\r\n'),
+    'lecture : CSV avec virgule, virgule + espace, espaces multiples, fins de ligne Windows');
+  check(same('Mach;Cd\n# commentaire\n0.5 0.15\n\n// autre\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33') && same('mach, cd\n0.5, 0.15\n0.9, 0.17\n1, 0.4\n1.5, 0.38\n2, 0.33'),
+    'lecture : en-tête, commentaires et lignes vides ignorés');
+  check(JSON.stringify(parseCurve(txt([[2, 0.33], [0.5, 0.15], [1.5, 0.38], [1, 0.4], [0.9, 0.17]]))) === JSON.stringify(pts(five)), 'lecture : points dans le désordre → triés par Mach');
+  const msg = (t) => { try { parseCurve(t); return ''; } catch (e) { return e.message; } };
+  check(/Ligne 3/.test(msg('0.5 0.15\n0.9 0.17\n1 abc\n1.5 0.38\n2 0.33')) && /Ligne 2/.test(msg('0.5 0.15\n0.9 0.17 0.3\n1 0.4\n1.5 0.38\n2 0.33')) && /Ligne 2/.test(msg('0.5 0.15\n0.9\n1 0.4\n1.5 0.38\n2 0.33')),
+    'erreurs : ligne illisible, trois nombres ou un seul → refusées avec le numéro de ligne');
+  check(/Ligne 2.*Mach/.test(msg('0.5 0.15\n9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /Ligne 1.*Cd/.test(msg('0.5 5\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /Ligne 1.*Cd/.test(msg('0.5 0\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /Ligne 1.*Mach/.test(msg('-1 0.2\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')),
+    'erreurs : Mach hors 0–6, Cd hors 0.01–2 (dont zéro et négatif) → refusés');
+  check(/en double/.test(msg('0.5 0.15\n0.9 0.17\n1 0.4\n1 0.38\n2 0.33')) && /au moins 5/.test(msg('0.5 0.15\n0.9 0.17\n1 0.4\n2 0.33')) && /au moins 5/.test(msg('')) && /au moins 5/.test(msg(null)) && /au moins 5/.test(msg('Mach Cd\n# rien')),
+    'erreurs : Mach en double, moins de 5 points, texte vide ou nul → refusés');
+  check(/0\.5abc|lisible/.test(msg('0.5abc 0.15\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /lisible/.test(msg('1e-1 0.15\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /lisible/.test(msg('0.5 NaN\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')) && /lisible/.test(msg('0.5 Infinity\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33')),
+    'erreurs : nombre à moitié lisible, notation scientifique, NaN, Infinity → refusés (rien n\'est deviné)');
+  const many = Array.from({ length: MAX_CURVE + 1 }, (_, i) => `${(i * 0.025).toFixed(3)} 0.3`).join('\n');
+  check(/200 points au maximum/.test(msg(many)) && parseCurve(many.split('\n').slice(0, MAX_CURVE).join('\n')).length === MAX_CURVE, `${MAX_CURVE} points au maximum, ${MAX_CURVE} acceptés`);
+  // curveOf : tolérant, jamais d'exception
+  check(curveOf({ ...cz, dragCurve: pts(five) }).length === 5 && curveOf({ ...cz, dragCurve: pts(five).slice(0, 4) }).length === 0 && curveOf({ ...cz, dragCurve: 'x' }).length === 0 && curveOf({}).length === 0,
+    'curveOf : 5 points valides → courbe ; moins de 5, valeur non liste ou absente → aucune');
+  check(JSON.stringify(curveOf({ ...cz, dragCurve: [...pts(five), { m: 'x', cd: 1 }, null, { m: 3, cd: 0 }].reverse() })) === JSON.stringify(pts(five)), 'curveOf : lignes invalides écartées, tri par Mach');
+  check(curveOf({ ...cz, dragCurve: [...pts(five), { m: 1, cd: 0.3 }] }).length === 0, 'curveOf : deux points au même Mach → courbe inutilisable (jamais de division par zéro dans le moteur)');
+  // profil → moteur : priorité courbe > paliers > BC
+  const both = { ...cz, dragCurve: pts(five), bcBands: [{ v: 600, bc: 0.2 }, { v: 800, bc: 0.25 }] }, eb = toEngine(both);
+  check(JSON.stringify(eb.drag) === JSON.stringify({ curve: five }) && eb.drag.bc === undefined && eb.drag.bands === undefined && toEngine({ ...both, dragCurve: [] }).drag.bands.length === 2,
+    'profil → moteur : la courbe prime sur les paliers et le BC ; courbe vidée → paliers de nouveau utilisés');
+  // couverture
+  const hi1 = pts([[1, 0.4], [1.5, 0.38], [2, 0.33], [2.5, 0.3], [3, 0.28]]), i1 = curveInfo(pts(five), 2.4), i2 = curveInfo(pts(five), 1.5), i3 = curveInfo(hi1, 2.4);
+  check(i1.aboveTop && !i2.aboveTop && !i1.noSubsonic && i3.noSubsonic && !i3.aboveTop && i1.lo === 0.5 && i1.hi === 2 && i1.n === 5,
+    'couverture : V0 au-dessus de la table, et table qui ne descend pas jusqu\'au subsonique, signalés', JSON.stringify([i1, i3]));
+}
+{
+  const s = defaults(), five = [[0.5, 0.15], [0.9, 0.17], [1, 0.4], [1.5, 0.38], [2, 0.33]];
+  s.profiles[0].dragCurve = five.map(([m, cd]) => ({ m, cd }));
+  const txt = JSON.stringify(exportData(s)), back = sanitize(JSON.parse(txt));
+  check(JSON.stringify(back.profiles[0]) === JSON.stringify(s.profiles[0]) && back.profiles[0].dragCurve.length === 5, 'aller-retour sauvegarde : courbe identique');
+  const good = () => JSON.parse(JSON.stringify(exportData(defaults())));
+  const ex = (mut) => { const f = good(); mut(f.data); return throws(() => sanitize(f)); };
+  const ok = (mut) => { const f = good(); mut(f.data); return sanitize(f); };
+  const c = (rows) => rows.map(([m, cd]) => ({ m, cd }));
+  check(ex((d) => { d.profiles[0].dragCurve = c(five.slice(0, 4)); }) && ex((d) => { d.profiles[0].dragCurve = c([...five, [1, 0.3]]); }) && ex((d) => { d.profiles[0].dragCurve = 'x'; }) && ex((d) => { d.profiles[0].dragCurve = { m: 1 }; }),
+    'sauvegarde : moins de 5 points, Mach en double, texte, objet → refusés');
+  check(ex((d) => { d.profiles[0].dragCurve = c([...five.slice(0, 4), [2, 0]]); }) && ex((d) => { d.profiles[0].dragCurve = c([...five.slice(0, 4), [9, 0.3]]); }) && ex((d) => { d.profiles[0].dragCurve = [...c(five.slice(0, 4)), null]; }) && ex((d) => { d.profiles[0].dragCurve = [...c(five.slice(0, 4)), { m: 'x', cd: 'y' }]; }) && ex((d) => { d.profiles[0].dragCurve = c(Array.from({ length: 201 }, (_, i) => [i * 0.02, 0.3])); }),
+    'sauvegarde : Cd nul, Mach hors 0–6, élément nul ou non numérique, plus de 200 points → refusés');
+  check(JSON.stringify(ok((d) => { d.profiles[0].dragCurve = c([...five].reverse()); }).profiles[0].dragCurve) === JSON.stringify(c(five)) && ok((d) => { d.profiles[0].dragCurve = null; }).profiles[0].dragCurve.length === 0 && ok((d) => { d.profiles[0].dragCurve = []; }).profiles[0].dragCurve.length === 0,
+    'sauvegarde : courbe triée par Mach ; null ou vide = aucune courbe');
+  const old = ok((d) => { delete d.profiles[0].dragCurve; });
+  check(old.profiles[0].dragCurve.length === 0 && throws(() => checkCurve(5, 'x')) && JSON.stringify(checkCurve(undefined)) === '[]', 'sauvegarde d\'avant la courbe : champ absent → aucune courbe');
+  const pol = ok((d) => { d.profiles[0].dragCurve = [{ m: 0.5, cd: 0.15, extra: 'x', __proto__: { m: 9 } }, ...c(five.slice(1))]; }).profiles[0].dragCurve;
+  check(pol.every((r) => Object.keys(r).sort().join() === 'cd,m'), 'sauvegarde : seuls Mach et Cd sont conservés dans chaque point');
 }
 
 // ------------------------------------------------------------------ T. thèmes
