@@ -3,13 +3,14 @@
 Application web installable, en français, pour Chrome sur Android. Aucune dépendance, aucune étape de
 build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne hors-ligne une fois installée.
 
-## État : étape 2 sur 3
+## État : étape 3 faite, sauf le Bluetooth
 
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Moteur G1/G7 validé sur les références Strelok ; écrans Tir, Cibles, Tableau ; profils ; vent ; angle de site ; thèmes sombre / rouge / e-ink | **faite** |
 | 2 | Météo par position, export (PNG, CSV, sauvegarde), réticule générique | **faite** |
-| 3 | Bluetooth (Kestrel), Coriolis, dérive gyroscopique, multi-BC / courbe de traînée perso | à faire |
+| 3 | Coriolis, dérive gyroscopique, multi-BC (BC par vitesse) | **faite** (voir « Étape 3 ») |
+| 3 bis | Bluetooth (Kestrel) ; courbe de traînée personnalisée (table Mach / Cd) | à faire |
 | 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer (l'étape 2 est faite : l'export est prêt) |
 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
@@ -52,6 +53,48 @@ la liste `themes` de `js/app.js` ; les tests signalent un oubli.
 * FFP : valable à tous les grossissements. SFP : le réticule n'est juste qu'à son grossissement d'étalonnage ; on saisit le grossissement
   actuel et celui d'étalonnage, la lecture est mise à l'échelle, et **sans ces deux valeurs aucun repère n'est affiché**.
 * Réglages enregistrés par profil. Aucun onglet ajouté (la barre reste à 5 onglets jusqu'à l'étape 4).
+
+## Étape 3 — ce qui a été fait (sans le Bluetooth)
+
+Les trois fonctions sont **désactivées par défaut** : sans réglage, les chiffres sont exactement ceux de l'étape 2 (testé).
+La colonne et la carte DÉRIVE contiennent alors tout : vent + (si activés) Coriolis + dérive gyroscopique.
+
+**Coriolis** (écran Plus → Corrections avancées → Coriolis).
+* Modèle complet en 3D : la rotation de la Terre (a = −2 Ω × v) agit pendant tout le vol, donc la déviation horizontale
+  (à droite dans l'hémisphère nord, à gauche dans le sud) **et** l'effet vertical selon le cap (Eötvös : tir vers l'est → la balle monte).
+* Il faut **la latitude et le cap de tir** (° depuis le nord ; même réglage que « Cap de tir » dans Météo). Tant que l'un des deux manque,
+  Coriolis **n'est pas appliqué** et l'application le dit (écran Tir, écran Plus) : jamais de valeur inventée.
+* Latitude : saisie à la main, ou bouton GPS (position demandée à l'appui, traitée sur l'appareil ; seule la latitude arrondie à 0.1° est gardée,
+  rien n'est envoyé). **Elle n'est pas écrite dans la sauvegarde** (comme la position GPS) : seul « activé » l'est, la latitude est à redonner après une restauration.
+* La feuille calcule en direct l'effet à la distance affichée, dans l'unité choisie. Ordres de grandeur : .308 à 1000 m, 45° de latitude, tir vers l'est :
+  ≈ 0.10 mrad de dérive et 0.09 mrad en hauteur ; .22 LR à 100 m : ≈ 0.02 mrad, négligeable.
+
+**Dérive gyroscopique** (fiche du profil → Canon → « Dérive gyroscopique » : désactivée / rayures à droite / rayures à gauche).
+* Approximation de Litz, la même qu'Applied Ballistics : déport = 1.25 · (Sg + 1.2) · t^1.83 pouces, avec t le temps de vol et Sg le facteur de stabilité
+  de Miller dans l'atmosphère du tir. Rayures à droite : la balle dérive à droite, donc la correction va à gauche.
+* **C'est une formule empirique, établie pour des balles de fusil supersoniques bien stabilisées : une estimation, pas une mesure.**
+  Pour la CZ457 (.22 LR, ≈ Mach 1 au départ) elle donne 1.4 clic à 100 m : à prendre comme un ordre de grandeur et à confronter au tir réel avant de l'activer.
+
+**BC par vitesse / multi-BC** (fiche du profil → « BC par vitesse (facultatif) », 2 à 4 paliers).
+* Chaque palier = un BC et la vitesse **à partir de laquelle** il vaut (m/s) : il s'applique à cette vitesse et au-dessus, jusqu'au seuil du palier suivant ;
+  sous le plus bas seuil, le dernier BC continue de s'appliquer. Exemple (valeurs inventées) : 0.50 dès 760 m/s, 0.48 dès 610 m/s, 0.45 dès 1 m/s.
+  Les paliers peuvent être saisis dans le désordre ; un seul palier est refusé (c'est le BC du profil).
+* La vitesse comparée aux seuils est celle de la balle **par rapport à l'air**. Le modèle (G1 ou G7) reste commun ; le BC unique du profil est ignoré dès que
+  deux paliers sont saisis. Le zéro utilise lui aussi les paliers.
+* Non fait : la courbe de traînée personnalisée (table Mach / Cd, type radar Doppler). Le point d'entrée est `makeDrag` dans `js/ballistics.js`.
+
+**Où ça se voit.** Écran Tir : une carte « Inclus dans les corrections » (absente tant que rien n'est actif) donne la part de chaque effet à la distance affichée.
+Écran Tableau : les effets compris sont listés sous le titre, sur l'image PNG et dans le CSV (jamais la latitude).
+
+**Validation** (`node test/validate.mjs`, partie D).
+* Recoupement avec `py_ballisticcalc` 3.1.1 (`test/xcheck-step3.json`, régénérable avec `test/gen_xcheck.py`) :
+  * Coriolis 3D (nord, est, ouest, hémisphère sud, équateur, vent oblique) : dérive ≤ 0.005 MOA, vitesse ≤ 0.06 %, hauteur au même niveau que sans Coriolis (≤ 0.014 MOA ; 0.13 MOA avec vent oblique, voir plus haut) ;
+  * dérive gyroscopique : 35 points (.22 LR, .308, 6.5, froid / altitude) et rayures à gauche, écart < 0.01 MOA ;
+  * multi-BC : contre une table de traînée à échelon exact intégrée par la bibliothèque, vitesse ≤ 0.07 %, hauteur ≤ 0.08 MOA, dérive ≤ 0.002 MOA. Le multi-BC natif de la
+    bibliothèque ne sert que de corroboration (≤ 0.15 MOA à 1000 m) : il n'évalue le BC qu'aux nœuds de la table (pas de 0.05 Mach) et lisse donc l'échelon.
+* Formules exactes sans traînée (BC 10⁶) : déviation ω·sin(lat)·D·T et Eötvös ω·cos(lat)·D·T à 1.5 % près ; signes, symétries, nullité à l'équateur et au pôle.
+* Multi-BC : le palier bas n'a aucun effet tant que la vitesse reste au-dessus du seuil (identique à l'octet près), résultat entre les deux BC uniques, ordre de saisie sans effet.
+* Contrôle de la validation elle-même : dix modifications volontaires du moteur (signes des termes de Coriolis, sin/cos, exposant de Litz, seuil de palier, palier inversé, Coriolis dans le zéro, Coriolis ignoré) font toutes échouer au moins un test ; seul le terme de Coriolis le long de la trajectoire (< 0.003 m/s, sans effet mesurable) n'est détectable par aucun test.
 
 ## Étape 4 (à cadrer) — onglet « Terrain » : croquis du champ de tir depuis une photo
 
@@ -115,7 +158,7 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
 
 ## Validation du moteur
 
-`node test/validate.mjs` (26 contrôles) :
+`node test/validate.mjs` (64 contrôles) :
 
 * **A. Tes références Strelok** (CZ457, G1 0.132, V0 330 m/s, zéro 50 m, 15 °C / 1000 hPa / 78 %) :
   vitesses à ≤ 0.15 m/s, hauteurs à ≤ 0.06 MOA (Strelok arrondit à 0.1), 100 m = 22 clics,
@@ -125,13 +168,16 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
   vent à 90° et 45°, angle de site. Écarts maximaux : vitesse ≤ 0.06 % (0.4 % en tir incliné, voir plus bas), hauteur ≤ 0.014 MOA (0.18 MOA à 1000 m
   avec vent oblique, soit 0.3 % de la correction), effet du vent ≤ 0.02 MOA.
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
+* **D. Étape 3** (38 contrôles) : Coriolis, dérive gyroscopique, multi-BC, détail dans la rubrique **Validation** de l'étape 3.
 
-`node test/modules.mjs` (80 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+`node test/modules.mjs` (99 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
 délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
-(aller-retour, fichiers invalides ou hostiles), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
+(aller-retour, fichiers invalides ou hostiles), réglages de l'étape 3 (profils d'avant l'étape 3, paliers invalides, Coriolis actif seulement si tout est connu,
+sauvegarde sans la latitude), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
 
-`node test/e2e.mjs` (87 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
-échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px). `SHOTS=dossier` enregistre des captures.
+`node test/e2e.mjs` (118 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
+échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px), et l'étape 3 (feuille Coriolis avec GPS simulé,
+paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.
@@ -153,8 +199,13 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
 ## Limites connues
 
 * Pas de copie de la base de balles ni des réticules de Strelok : les profils se saisissent à la main.
-* Dérive gyroscopique et Coriolis absents (étape 3) : la dérive affichée vient du vent seul.
-* Le Bluetooth n'est pas testable sans l'appareil ; la mesure d'angle de site par capteur n'a pas pu être
+* Coriolis, dérive gyroscopique et BC par vitesse sont désactivés par défaut (voir « Étape 3 »). La dérive de Litz est une estimation, faite pour des balles
+  de fusil supersoniques : pour un .22 LR, ordre de grandeur seulement.
+* Le zéro est purement vertical (comme JBM, Strelok, Applied Ballistics) et la dérive affichée est celle de la balle par rapport à l'axe du canon. Si tu règles aussi la
+  dérive en zérotant, Coriolis et la dérive gyroscopique sont déjà absorbés à la distance du zéro et comptés en trop d'autant : négligeable pour un .308 à 100 m
+  (≤ 0.03 mrad), 0.075 mrad (0.8 clic) pour un .22 LR zéroté à 50 m avec la dérive gyroscopique activée.
+* Pas de courbe de traînée personnalisée (table Mach / Cd) : reste à faire avec le Bluetooth.
+* Le Bluetooth (Kestrel) reste à faire et n'est pas testable sans l'appareil ; la mesure d'angle de site par capteur n'a pas pu être
   testée hors du téléphone (saisie manuelle possible ; bouton « ± signe » si le sens est inversé).
 * La réponse réelle d'Open-Meteo n'a pas pu être testée depuis l'environnement de développement (réseau restreint) : la requête et le
   format suivent la documentation du service et sont testés avec des réponses simulées. À vérifier une fois sur le téléphone.
@@ -167,13 +218,14 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
 ```
 index.html  manifest.webmanifest  sw.js
 css/app.css            thèmes et mise en page
-js/ballistics.js       moteur (atmosphère, traînée G1/G7, RK4 3D, zéro, tir, stabilité) — sans DOM
+js/ballistics.js       moteur (atmosphère, traînée G1/G7 et multi-BC, RK4 3D avec Coriolis, zéro, tir, dérive gyroscopique, stabilité) — sans DOM
 js/drag-tables.js      tables G1 et G7
-js/store.js            profils, état, sauvegarde locale, import validé d'une sauvegarde
+js/store.js            profils (dont dérive gyroscopique et paliers de BC), état (dont réglage Coriolis), sauvegarde locale, import validé d'une sauvegarde
 js/weather.js          météo par position (Open-Meteo, vent → repère du tireur) — sans DOM
 js/reticle.js          réticule générique (point de visée, SVG) — sans DOM
 js/export.js           CSV, image PNG, livraison du fichier (partage ou téléchargement)
-js/app.js              interface (5 écrans, feuilles de saisie)
+js/app.js              interface (5 écrans, feuilles de saisie dont Coriolis et profil)
 fonts/  icons/         IBM Plex en local (hors-ligne), icônes
-test/                  validate.mjs (moteur), modules.mjs (étape 2), e2e.mjs (navigateur)
+test/                  validate.mjs (moteur), modules.mjs (modules sans DOM), e2e.mjs (navigateur)
+                       xcheck-data.json, xcheck-step3.json (références py_ballisticcalc 3.1.1), gen_xcheck.py (les régénère : pip install py-ballisticcalc==3.1.1)
 ```

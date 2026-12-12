@@ -7,6 +7,7 @@ export const G0 = 9.80665;                 // m/s²
 const LB_IN2 = 703.0695796;                // kg/m² pour 1 lb/in² (unité du BC)
 export const GRAIN_KG = 0.00006479891;
 export const MOA_MRAD = 0.29088820866572;  // 1 MOA vrai (1/60°) en mrad
+export const OMEGA = 7.2921159e-5;         // vitesse de rotation de la Terre (jour sidéral), rad/s
 
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
@@ -34,28 +35,47 @@ function interp(M, C) {
   };
 }
 
-// Renvoie k(mach) tel que a_traînée = -k * rho * |v| * v   (k en m²/kg).
-// drag = { model:'G1'|'G7', bc }  (bc en lb/in²).
-// Étape 3 (multi-BC / courbe perso) : brancher ici une table [Mach, Cd] ou un BC par vitesse.
+// Renvoie k(mach, v) tel que a_traînée = -k * rho * |v| * v   (k en m²/kg ; v = vitesse de la balle par rapport à l'air, m/s).
+// drag = { model:'G1'|'G7', bc }  (bc en lb/in²) ou, en multi-BC, { model, bands:[{ v, bc }, …] } :
+// le BC d'un palier vaut pour une vitesse ≥ son seuil v (m/s), jusqu'au seuil du palier suivant ; sous le plus bas
+// seuil, le palier le plus bas continue de s'appliquer. Un seul palier = un BC constant.
 export function makeDrag(drag) {
   const table = drag.model === 'G7' ? G7 : G1;
   const cd = interp(table.map(r => r[0]), table.map(r => r[1]));
-  const k0 = (Math.PI / 8) / (drag.bc * LB_IN2);
-  return (mach) => k0 * cd(mach);
+  const kOf = (bc) => (Math.PI / 8) / (bc * LB_IN2);
+  const bands = Array.isArray(drag.bands) && drag.bands.length ? drag.bands.slice().sort((a, b) => a.v - b.v) : null;
+  if (!bands) { const k0 = kOf(drag.bc); return (mach) => k0 * cd(mach); }
+  const ks = bands.map((b) => kOf(b.bc));
+  return (mach, v) => {
+    let i = bands.length - 1;
+    while (i > 0 && v < bands[i].v) i--;
+    return ks[i] * cd(mach);
+  };
+}
+
+// ---------------------------------------------------------------- Coriolis
+// Vecteur rotation de la Terre dans le repère du tireur (x = vers la cible, y = haut, z = droite), en rad/s.
+// lat en degrés (nord > 0), az = cap de tir en degrés depuis le nord (90 = vers l'est).
+// Accélération de Coriolis : a = −2 Ω × v. Hémisphère nord : déviation à droite ; tir vers l'est : la balle monte (Eötvös).
+export function coriolisOmega(lat, az) {
+  const l = lat * Math.PI / 180, a = az * Math.PI / 180;
+  return [OMEGA * Math.cos(l) * Math.cos(a), OMEGA * Math.sin(l), -OMEGA * Math.cos(l) * Math.sin(a)];
 }
 
 // ---------------------------------------------------------------- intégration
 // Intègre depuis la bouche jusqu'à x = xEnd. Renvoie l'état exact à xEnd.
 export function fly(env, b, xEnd) {
-  const { kd, rho, c, wx, wz } = env;
+  const { kd, rho, c, wx, wz, om } = env;
   const dt0 = env.dt || 0.0005;
   let x = 0, y = 0, z = 0, t = 0;
   let vx = env.v0 * Math.cos(b), vy = env.v0 * Math.sin(b), vz = 0;
   const acc = (vx_, vy_, vz_) => {
     const rx = vx_ - wx, rz = vz_ - wz;
     const rv = Math.sqrt(rx * rx + vy_ * vy_ + rz * rz);
-    const f = kd(rv / c) * rho * rv;
-    return [-f * rx, -f * vy_ - G0, -f * rz];
+    const f = kd(rv / c, rv) * rho * rv;
+    const ax = -f * rx, ay = -f * vy_ - G0, az = -f * rz;
+    if (!om) return [ax, ay, az];
+    return [ax - 2 * (om[1] * vz_ - om[2] * vy_), ay - 2 * (om[2] * vx_ - om[0] * vz_), az - 2 * (om[0] * vy_ - om[1] * vx_)];
   };
   const step = (h) => {
     const a1 = acc(vx, vy, vz);
@@ -105,22 +125,39 @@ function solve(f, lo, hi) {
 }
 
 // ---------------------------------------------------------------- profil
-// profile = { drag:{model,bc}, v0, tRef, tempSens, sightHeight(m), mass(kg), diameter(m), length(m),
-//             twist(m par tour), click:{value, unit:'mrad'|'moa'},
-//             zero:{ dist, atm:{T,P,RH} } }
+// profile = { drag:{model,bc} ou {model,bands:[{v,bc}]}, v0, tRef, tempSens, sightHeight(m), mass(kg), diameter(m), length(m),
+//             twist(m par tour), spin(+1 rayures à droite, −1 à gauche, absent ou 0 : pas de dérive gyroscopique),
+//             click:{value, unit:'mrad'|'moa'}, zero:{ dist, atm:{T,P,RH} } }
 export function v0At(profile, T) {
   return profile.v0 + (profile.tempSens || 0) * (T - profile.tRef);
 }
 
-export function envFor(profile, atm, wind) {
+// coriolis = { lat, az } (degrés) ou absent. Le zéro n'en tient jamais compte (voir makeZero).
+export function envFor(profile, atm, wind, coriolis) {
   const a = atmosphere(atm);
+  const cor = coriolis && Number.isFinite(coriolis.lat) && Number.isFinite(coriolis.az);
   return {
     kd: makeDrag(profile.drag), rho: a.rho, c: a.c,
-    v0: v0At(profile, atm.T), wx: wind ? wind.x : 0, wz: wind ? wind.z : 0
+    v0: v0At(profile, atm.T), wx: wind ? wind.x : 0, wz: wind ? wind.z : 0,
+    om: cor ? coriolisOmega(coriolis.lat, coriolis.az) : null
   };
 }
 
-// Angle de la ligne de visée relatif à l'axe du canon au zéro (rad).
+// Dérive gyroscopique (approximation de Litz, celle d'Applied Ballistics) : déport latéral en mètres, + = à droite.
+// SD [pouces] = 1.25 · (Sg + 1.2) · t^1.83, t = temps de vol en s, Sg = facteur de stabilité de Miller dans l'atmosphère du tir.
+// profile.spin = +1 (rayures à droite), −1 (à gauche) ou absent / 0 (désactivée). Formule empirique, établie pour des balles
+// de fusil supersoniques correctement stabilisées : une estimation, pas une mesure.
+export function spinDrift(profile, atm, t) {
+  const dir = profile.spin > 0 ? 1 : profile.spin < 0 ? -1 : 0;
+  if (!dir || !(t > 0)) return 0;
+  return dir * 1.25 * (stability(profile, atm) + 1.2) * Math.pow(t, 1.83) * 0.0254;
+}
+
+// Angle de la ligne de visée relatif à l'axe du canon au zéro (rad). Le zéro est purement vertical : il ne tient compte ni de
+// Coriolis ni de la dérive gyroscopique (comme JBM, Strelok, Applied Ballistics et py_ballisticcalc), et la dérive affichée est
+// celle de la balle par rapport à l'axe du canon. Si l'on règle aussi la dérive en zérotant, ces effets sont déjà absorbés à la
+// distance du zéro et le calcul les compte en trop d'autant : Coriolis 0.007 mrad (.308 à 100 m), dérive gyroscopique 0.025 mrad
+// (.308 à 100 m) mais 0.075 mrad (0.8 clic) pour un .22 LR zéroté à 50 m.
 export function makeZero(profile) {
   const h = profile.sightHeight, xz = profile.zero.dist;
   const env = envFor(profile, profile.zero.atm, null);
@@ -135,11 +172,11 @@ export function windVector(speed, dirDeg) {
 }
 
 // Résout un tir à la distance de visée D (m) avec angle de site eps (rad, + = cible plus haute).
-// cond = { atm:{T,P,RH}, wind:{speed,dir}, eps }
+// cond = { atm:{T,P,RH}, wind:{speed,dir}, eps, coriolis?:{lat,az} }   (lat, az en degrés ; sans coriolis : Terre immobile)
 export function shot(profile, zero, cond, D) {
   const eps = cond.eps || 0;
   const w = cond.wind ? windVector(cond.wind.speed || 0, cond.wind.dir || 0) : { x: 0, z: 0 };
-  const env = envFor(profile, cond.atm, w);
+  const env = envFor(profile, cond.atm, w, cond.coriolis);
   const h = profile.sightHeight;
   const xt = D * Math.cos(eps);
   const f = (b) => fly(env, b, xt).y - (h * Math.cos(b) + D * Math.sin(eps));
@@ -147,11 +184,13 @@ export function shot(profile, zero, cond, D) {
   if (!(b === b)) return { D, ok: false };
   const end = fly(env, b, xt);
   const phi = b - zero.theta - eps;                  // correction d'élévation (rad), + = vers le haut
-  const psi = -Math.atan2(end.z, D);                 // correction de dérive (rad), + = vers la droite
+  const sd = spinDrift(profile, cond.atm, end.t);    // déport dû à la rotation de la balle (m, + = à droite)
+  const psi = -Math.atan2(end.z + sd, D);            // correction de dérive (rad), + = vers la droite
   const a = atmosphere(cond.atm);
   return {
     D, ok: true,
-    elev: phi * 1000, wind: psi * 1000,              // mrad
+    elev: phi * 1000, wind: psi * 1000,              // mrad ; « wind » = toute la dérive : vent + Coriolis + dérive gyroscopique
+    spin: -Math.atan2(sd, D) * 1000,                 // mrad : part de la dérive gyroscopique dans « wind » (0 si désactivée)
     elevCm: Math.tan(phi) * D * 100, windCm: Math.tan(psi) * D * 100,
     v: end.v, t: end.t,
     energy: 0.5 * profile.mass * end.v * end.v,

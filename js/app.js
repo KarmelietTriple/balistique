@@ -3,7 +3,7 @@ import * as B from './ballistics.js';
 import * as W from './weather.js';
 import * as RET from './reticle.js';
 import * as X from './export.js';
-import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, THEME_META } from './store.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, MAX_BANDS, THEME_META } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
@@ -21,9 +21,10 @@ let zc = { key: '', val: null };
 function kit() {
   const p = prof(), e = toEngine(p), key = JSON.stringify(e);
   if (zc.key !== key) zc = { key, val: B.makeZero(e) };
-  const w = S.weather;
-  const cond = { atm: { T: w.T, P: w.P, RH: w.RH }, wind: S.wind, eps: S.site * Math.PI / 180 };
-  return { p, e, zero: zc.val, cond, click: e.click, shot: (D) => (zc.val.theta === zc.val.theta ? B.shot(e, zc.val, cond, D) : { ok: false }) };
+  const w = S.weather, ci = coriolisOf(S);
+  const cond = { atm: { T: w.T, P: w.P, RH: w.RH }, wind: S.wind, eps: S.site * Math.PI / 180, coriolis: ci.active ? { lat: ci.lat, az: ci.az } : undefined };
+  // shot(D, autre) : même calcul avec d'autres conditions (par exemple sans Coriolis, pour isoler sa part)
+  return { p, e, zero: zc.val, cond, ci, click: e.click, shot: (D, c = cond) => (zc.val.theta === zc.val.theta ? B.shot(e, zc.val, c, D) : { ok: false }) };
 }
 
 // ------------------------------------------------------------------ formats
@@ -34,6 +35,27 @@ const DEC = { big: { clicks: 0, mrad: 2, moa: 1, cm: 1 }, cell: { clicks: 1, mra
 const fx = (x, n = 1) => { let s = x.toFixed(n); if (/^-0(\.0*)?$/.test(s)) s = s.slice(1); return s.replace('-', '−'); };
 const fmtU = (v, u, mode) => { const n = DEC[mode][u]; return Math.abs(v) < 0.5 * 10 ** -n ? '0' : fx(v, n); };
 const conv = (mrad, cm, click) => ({ clicks: B.mradToClicks(mrad, click), mrad, moa: B.mradToMoa(mrad), cm });
+// Part d'un effet dans la correction, en mots : « 1.4 clics à gauche », « négligeable ». mrad > 0 = à droite / plus haut.
+function partTxt(K, D, mrad, pos, neg) {
+  const u = S.unit, c = conv(mrad, Math.tan(mrad / 1000) * D * 100, K.click), t = fmtU(Math.abs(c[u]), u, 'cell');
+  return t === '0' ? 'négligeable' : `${t} ${UL[u]} ${mrad > 0 ? pos : neg}`;
+}
+const sideTxt = (K, D, mrad) => partTxt(K, D, mrad, 'à droite', 'à gauche');
+const vertTxt = (K, D, mrad) => partTxt(K, D, mrad, 'plus haut', 'plus bas');
+// Ce qui entre dans les corrections au-delà du BC unique, du vent et de l'angle de site, avec la part de chaque effet à la distance affichée.
+function advLines(K, s) {
+  const out = [], D = S.dist, nb = bandsOf(K.p).length;
+  if (nb) out.push({ t: `BC par vitesse : ${nb} paliers` });
+  if (K.e.spin && s.ok) out.push({ t: `Dérive gyroscopique : ${sideTxt(K, D, s.spin)}` });
+  if (K.ci.active && s.ok) {
+    const n = K.shot(D, { ...K.cond, coriolis: undefined });
+    if (n.ok) out.push({ t: `Coriolis : ${sideTxt(K, D, s.wind - n.wind)} · ${vertTxt(K, D, s.elev - n.elev)}` });
+  }
+  if (K.ci.on && !K.ci.active) out.push({ t: 'Coriolis activé mais latitude ou cap de tir manquant : non appliqué', warn: true });
+  return out;
+}
+// Étiquettes pour les exports (le tableau imprimé doit dire ce qui y est compris ; jamais la latitude).
+const advTags = (K) => [...(bandsOf(K.p).length ? ['BC par vitesse'] : []), ...(K.e.spin ? ['dérive gyroscopique'] : []), ...(K.ci.active ? ['Coriolis'] : [])];
 const valSize = (s) => (s.length <= 2 ? 80 : s.length === 3 ? 64 : s.length === 4 ? 52 : s.length === 5 ? 42 : 36);
 const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : `il y a ${Math.floor(m / 60)} h`; };
 
@@ -105,7 +127,16 @@ function viewTir() {
     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
       <button data-act="site" class="mono" style="background:none;border:0;padding:0;font-size:22px;font-weight:600;min-height:44px">${fx(S.site, 1)}°</button>
       <button class="btn sm" data-act="site" style="padding:0 10px;font-size:13px">Mesurer</button></div></div></div>`;
-  return head + cards + dist + mini + reticleLink(K, s);
+  return head + cards + dist + mini + advLink(K, s) + reticleLink(K, s);
+}
+
+// Rappel de ce qui est compris dans les chiffres (absent tant que BC par vitesse, dérive gyroscopique et Coriolis sont tous désactivés).
+function advLink(K, s) {
+  const lines = advLines(K, s);
+  if (!lines.length) return '';
+  return `<div class="pad" style="padding:12px 16px 0"><button class="card link" data-act="tab" data-v="plus">
+    <span class="grow" style="display:flex;flex-direction:column;gap:3px"><span class="sub" style="font-size:12px">Inclus dans les corrections</span>
+    ${lines.map((l) => `<span class="mono" style="font-size:14px;font-weight:500${l.warn ? ';color:var(--warn)' : ''}">${esc(l.t)}</span>`).join('')}</span>${chev}</button></div>`;
 }
 
 // Réticule : où placer la cible pour tenir la correction (voir js/reticle.js).
@@ -191,7 +222,7 @@ function viewTableau() {
       ${cols.map((c) => `<td class="r mono"${COLS[c].color ? ` style="color:${COLS[c].color};font-weight:600"` : ''}>${r.s.ok ? COLS[c].get(r) : '—'}</td>`).join('')}</tr>`).join('');
   const w = S.weather;
   return `<div style="padding:16px 16px 0;display:flex;flex-direction:column;gap:4px"><h1>Tableau de tir</h1>
-  <span class="sub">${esc(K.p.name)} · ${esc(K.p.ammo)} · ${fx(w.T, 0)} °C · ${fx(w.P, 0)} hPa · vent ${fx(S.wind.speed, 1)} m/s${S.wind.speed ? ' ' + S.wind.dir + '°' : ''}${S.site ? ' · site ' + fx(S.site, 1) + '°' : ''}</span></div>
+  <span class="sub">${esc(K.p.name)} · ${esc(K.p.ammo)} · ${fx(w.T, 0)} °C · ${fx(w.P, 0)} hPa · vent ${fx(S.wind.speed, 1)} m/s${S.wind.speed ? ' ' + S.wind.dir + '°' : ''}${S.site ? ' · site ' + fx(S.site, 1) + '°' : ''}${advTags(K).length ? ' · ' + advTags(K).join(', ') : ''}</span></div>
 <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:14px 16px 12px">${unitSeg()}
   <button class="btn sm" data-act="range" style="font-weight:500">${S.table.from}–${S.table.to} m · pas ${S.table.step}</button></div>
 <div class="pad"><div class="tbl${cols.length > 3 ? ' dense' : ''}"><table>
@@ -236,14 +267,20 @@ function viewMeteo() {
 }
 
 // ------------------------------------------------------------------ écran Plus
+function coriolisStatus() {
+  const c = coriolisOf(S);
+  if (!c.on) return 'Désactivé';
+  if (!c.active) return `Activé, mais ${c.lat === null && c.az === null ? 'latitude et cap de tir manquent' : c.lat === null ? 'la latitude manque' : 'le cap de tir manque'} : non appliqué`;
+  return `Actif · ${fx(Math.abs(c.lat), 1)}° ${c.lat < 0 ? 'S' : 'N'} · cap ${c.az}°`;
+}
 function viewPlus() {
   const K = kit();
   const prof_ = S.profiles.map((p) => {
     const e = toEngine(p), sgv = B.stability(e, { T: p.zeroT, P: p.zeroP, RH: p.zeroRH }), act = p.id === S.activeId;
     return `<div class="card" style="${act ? 'border:2px solid var(--tx)' : ''}"><div class="row"><button class="grow" data-act="activate" data-id="${p.id}" style="background:none;border:0;padding:0;text-align:left;min-height:48px" aria-pressed="${act}">
       <b style="font-size:17px">${esc(p.name)}</b>${act ? ' <span class="badge" style="margin-left:6px">ACTIF</span>' : ''}<br>
-      <span class="sub">${esc(p.ammo)} · ${p.bcModel} ${p.bc} · ${p.v0} m/s · zéro ${p.zeroDist} m</span><br>
-      <span class="sub mono" style="font-size:12px">stabilité Sg ${sgv.toFixed(2)}${sgv < 1.3 ? ' — insuffisante' : ''}${p.sightOk ? '' : ' · hauteur de lunette à confirmer'}</span></button>
+      <span class="sub">${esc(p.ammo)} · ${bandsOf(p).length ? `${p.bcModel} multi-BC ×${bandsOf(p).length}` : `${p.bcModel} ${p.bc}`} · ${p.v0} m/s · zéro ${p.zeroDist} m</span><br>
+      <span class="sub mono" style="font-size:12px">stabilité Sg ${sgv.toFixed(2)}${sgv < 1.3 ? ' — insuffisante' : ''}${p.spin === 'right' || p.spin === 'left' ? ' · dérive gyro ' + (p.spin === 'right' ? 'à droite' : 'à gauche') : ''}${p.sightOk ? '' : ' · hauteur de lunette à confirmer'}</span></button>
       <button class="btn sm" data-act="editProfile" data-id="${p.id}">Modifier</button></div></div>`;
   }).join('');
   const themes = [['dark', 'Sombre'], ['red', 'Rouge'], ['eink', 'E-ink'], ['kaki', 'Kaki & orange'], ['ambre', 'Ambre'], ['sable', 'Sable'], ['marine', 'Marine & jaune']];
@@ -251,6 +288,9 @@ function viewPlus() {
 <div class="stack">
   <div class="grp" style="margin:0">PROFILS</div>${prof_}
   <button class="btn" data-act="newProfile" style="min-height:52px">+ Nouveau profil (copie du profil actif)</button>
+  <div class="grp">CORRECTIONS AVANCÉES</div>
+  <button class="card link" data-act="coriolis"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Coriolis</b><span class="sub">${coriolisStatus()}</span></span>${chev}</button>
+  <p class="sub" style="margin:0 2px;line-height:1.4">Dérive gyroscopique et BC par vitesse : dans la fiche de chaque profil (Modifier).</p>
   <div class="grp">AFFICHAGE</div>
   <div class="card" style="display:flex;flex-direction:column;gap:12px">
     <div class="grp" style="margin:0">THÈME</div>
@@ -262,11 +302,11 @@ function viewPlus() {
   <button class="card link" data-act="backup"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Sauvegarde et restauration</b><span class="sub">Profils, cibles et réglages dans un fichier JSON</span></span>${chev}</button>
   <div class="grp">À PROPOS</div>
   <div class="card sub" style="line-height:1.5">
-    <b style="color:var(--tx)">Balistique v1.1 · étape 2</b><br>
-    Moteur : traînée G1/G7, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre. Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
+    <b style="color:var(--tx)">Balistique v1.2 · étape 3 (sans Bluetooth)</b><br>
+    Moteur : traînée G1/G7 (BC unique ou par vitesse), intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre, Coriolis et dérive gyroscopique (désactivés par défaut). Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
     Météo par position, export (PNG, CSV, sauvegarde) et réticule générique.<br>
     Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies.<br>
-    Pas encore inclus : Coriolis, dérive gyroscopique, multi-BC (étape 3). Vérifie toujours les corrections au tir réel.
+    Pas encore inclus : Bluetooth (Kestrel) et courbe de traînée personnalisée. Vérifie toujours les corrections au tir réel.
   </div>
 </div>`;
 }
@@ -390,6 +430,47 @@ function colsSheet() {
   });
 }
 
+// ------------------------------------------------------------------ Coriolis
+function coriolisSheet() {
+  const K = kit(), c0 = coriolisOf(S), D = S.dist;
+  sheet({
+    title: 'Coriolis',
+    body: `<p class="sub" style="margin:0;line-height:1.4">La rotation de la Terre dévie la balle : à droite dans l'hémisphère nord, à gauche dans l'hémisphère sud, et plus haut ou plus bas selon le cap (effet Eötvös). L'effet croît avec la distance : de l'ordre de 0.1 mrad à 1000 m pour un .308, négligeable pour un .22 LR à 100 m.</p>
+      <label class="chk"><span>Appliquer l'effet Coriolis</span><input type="checkbox" name="on"${c0.on ? ' checked' : ''}></label>
+      ${fld('Latitude', 'lat', c0.lat ?? '', { unit: '°', hint: "Nord positif, sud négatif (−90 à 90). 1° d'erreur change l'effet de moins de 2 %. Jamais écrite dans la sauvegarde." })}
+      <button type="button" class="btn" id="gps" style="width:100%">Prendre la latitude avec le GPS</button>
+      ${fld('Cap de tir', 'az', S.azimuth ?? '', { unit: '°', hint: 'Depuis le nord : 0 = nord, 90 = est, 180 = sud, 270 = ouest. Même valeur que dans Météo.' })}
+      <p class="sub" id="corTxt" style="margin:0;line-height:1.4" role="status"></p>`,
+    onSubmit: (fd) => {
+      const on = !!fd.get('on'), ls = String(fd.get('lat')).trim(), as = String(fd.get('az')).trim();
+      const lat = ls === '' ? null : num(ls), az = as === '' ? null : num(as);
+      if (lat !== null && !inRange(lat, -90, 90)) return 'La latitude doit être entre −90° et 90° (nord positif).';
+      if (az !== null && !inRange(az, 0, 360)) return 'Le cap de tir doit être entre 0° et 360°.';
+      if (on && (lat === null || az === null)) return 'Pour appliquer Coriolis, renseigne la latitude et le cap de tir.';
+      S.coriolis = { on, lat: lat === null ? null : Math.round(lat * 10) / 10 };
+      S.azimuth = az === null ? null : ((Math.round(az) % 360) + 360) % 360;
+    },
+    onOpen: (form) => {
+      const txt = form.querySelector('#corTxt');
+      const draw = () => {
+        const lat = num(form.elements.lat.value), az = num(form.elements.az.value);
+        if (!inRange(lat, -90, 90) || !inRange(az, 0, 360)) { txt.textContent = `Renseigne la latitude et le cap de tir pour voir l'effet à ${D} m.`; return; }
+        const w = K.shot(D, { ...K.cond, coriolis: { lat, az } }), n = K.shot(D, { ...K.cond, coriolis: undefined });
+        txt.textContent = !w.ok || !n.ok ? `Calcul impossible à ${D} m.`
+          : `À ${D} m (profil actif), Coriolis modifie la correction de : dérive ${sideTxt(K, D, w.wind - n.wind)} ; hauteur ${vertTxt(K, D, w.elev - n.elev)}.`;
+      };
+      form.addEventListener('input', draw); form.addEventListener('change', draw); draw();
+      const gps = form.querySelector('#gps'), err = form.querySelector('.err');
+      gps.onclick = async () => {                                   // seule la latitude (0.1°) est gardée ; rien n'est envoyé
+        err.textContent = ''; gps.disabled = true; gps.textContent = 'Localisation…';
+        try { form.elements.lat.value = (Math.round((await getPosition()).lat * 10) / 10).toFixed(1); draw(); }
+        catch (e) { err.textContent = e instanceof W.WeatherError ? e.message : 'Position introuvable.'; }
+        gps.disabled = false; gps.textContent = 'Prendre la latitude avec le GPS';
+      };
+    }
+  });
+}
+
 // ------------------------------------------------------------------ météo par position
 function getPosition() {
   return new Promise((resolve, reject) => {
@@ -471,7 +552,8 @@ function tableCard(K) {
   const cols = S.table.cols.filter((c) => COLS[c]), clickU = K.p.clickUnit === 'moa' ? 'MOA' : 'mrad';
   return {
     title: 'Tableau de tir',
-    lines: [`${K.p.name} · ${K.p.ammo}`, conditionsLine(K), `Zéro ${K.p.zeroDist} m · 1 clic = ${K.p.clickVal} ${clickU}`],
+    lines: [`${K.p.name} · ${K.p.ammo}`, conditionsLine(K), `Zéro ${K.p.zeroDist} m · 1 clic = ${K.p.clickVal} ${clickU}`,
+      ...(advTags(K).length ? [`Inclus : ${advTags(K).join(', ')}`] : [])],
     cols: cols.map((c) => ({ h: COLS[c].h, unit: COLS[c].unit(), bold: !!COLS[c].color })),
     rows: tableRows(K).map((r) => ({ dist: r.dist, name: r.name, cells: cols.map((c) => (r.ok ? COLS[c].get(r) : '—')) })),
     foot: ['Haut : + monter, − descendre. Dérive : + à droite, − à gauche.',
@@ -497,7 +579,7 @@ async function doExport(d) {
     const base = `tableau-${X.slug(K.p.name)}-${X.stamp()}`;
     if (d.kind === 'png') { blob = await X.png(tableCard(K)); name = `${base}.png`; }
     else {
-      const meta = [`Balistique — ${K.p.name} — ${K.p.ammo}`, `${conditionsLine(K)} · zéro ${K.p.zeroDist} m`];
+      const meta = [`Balistique — ${K.p.name} — ${K.p.ammo}`, `${conditionsLine(K)} · zéro ${K.p.zeroDist} m${advTags(K).length ? ' · inclus : ' + advTags(K).join(', ') : ''}`];
       blob = new Blob([X.csv(meta, tableRows(K))], { type: 'text/csv;charset=utf-8' }); name = `${base}.csv`;
     }
     const res = await X.deliver(blob, name, d.how);
@@ -558,24 +640,55 @@ function pickSheet(kind) {
 
 const PF = [
   ['g', 'PROFIL'], ['name', 'Nom du profil', 'text'], ['ammo', 'Munition', 'text'],
-  ['g', 'BALISTIQUE'], ['bcModel', 'Modèle de traînée', 'sel', ['G1', 'G7']], ['bc', 'Coefficient balistique (BC)', 'lb/in²', 0.01, 2],
+  ['g', 'BALISTIQUE'], ['bcModel', 'Modèle de traînée', 'sel', ['G1', 'G7']], ['bc', 'Coefficient balistique (BC)', 'lb/in²', 0.01, 2, 'Ignoré si des paliers sont renseignés dans « BC par vitesse » plus bas.'],
   ['v0', 'Vitesse initiale V0', 'm/s', 50, 1500], ['vTemp', 'Température de mesure de V0', '°C', -40, 60],
   ['tempSens', 'Sensibilité de la poudre', 'm/s par °C', -5, 5, '0 = désactivée. Ajoute (ou retire) cette vitesse par degré d\'écart avec la température de mesure.'],
   ['g', 'BALLE'], ['massG', 'Masse', 'g', 0.1, 60], ['diaMm', 'Diamètre', 'mm', 2, 20], ['lenMm', 'Longueur', 'mm', 2, 100],
   ['g', 'CANON'], ['twistIn', 'Pas de rayure (1 tour en…)', 'pouces', 2, 40],
+  ['spin', 'Dérive gyroscopique (rotation de la balle)', 'sel', [['off', 'Désactivée'], ['right', 'Rayures à droite (cas courant)'], ['left', 'Rayures à gauche']], null,
+    'Approximation de Litz (comme Applied Ballistics), faite pour des balles de fusil bien stabilisées : une estimation. Pousse la balle à droite (rayures à droite), donc la correction va à gauche.'],
   ['g', 'LUNETTE'], ['scope', 'Modèle', 'text'], ['focal', 'Plan focal', 'sel', ['FFP', 'SFP']],
   ['clickVal', "Valeur d'un clic", '', 0.01, 5], ['clickUnit', 'Unité du clic', 'sel', ['mrad', 'moa']],
   ['sightCm', "Hauteur de la lunette (axe du canon → centre de la lunette)", 'cm', 0.5, 20, '1 cm d\'erreur ≈ 1 clic à 100 m.'],
+  ['g', 'BC PAR VITESSE (FACULTATIF)'], ['bands'],
   ['g', 'ZÉRO'], ['zeroDist', 'Distance du zéro', 'm', 5, 1000], ['zeroT', 'Température au zéro', '°C', -40, 60],
   ['zeroP', 'Pression au zéro (station)', 'hPa', 300, 1100], ['zeroRH', 'Humidité au zéro', '%', 0, 100]
 ];
+
+// Multi-BC : MAX_BANDS lignes « BC / à partir de (m/s) », celles qui sont vides sont ignorées.
+function bandsBody(p) {
+  const rows = bandsOf(p);
+  let h = `<p class="sub" style="margin:0;line-height:1.4">Si le fabricant donne plusieurs BC selon la vitesse : chaque BC vaut à partir de sa vitesse, vers le bas, jusqu'au palier suivant ; sous le plus bas seuil, le dernier BC continue de s'appliquer. Il en faut au moins deux (${MAX_BANDS} au maximum), sinon laisse tout vide. Le modèle (G1 ou G7) est celui choisi plus haut.</p>`;
+  for (let i = 0; i < MAX_BANDS; i++) h += `<div class="two">${fld(`Palier ${i + 1} : BC`, `b${i}bc`, rows[i] ? rows[i].bc : '')}${fld('à partir de', `b${i}v`, rows[i] ? rows[i].v : '', { unit: 'm/s' })}</div>`;
+  return h;
+}
+// Lit les lignes de paliers du formulaire → liste triée, ou message d'erreur.
+function readBands(fd) {
+  const rows = [];
+  for (let i = 0; i < MAX_BANDS; i++) {
+    const bs = String(fd.get(`b${i}bc`)).trim(), vs = String(fd.get(`b${i}v`)).trim();
+    if (!bs && !vs) continue;
+    if (!bs || !vs) return `Palier ${i + 1} : renseigne le BC et la vitesse, ou vide les deux cases.`;
+    const bc = num(bs), v = num(vs);
+    if (!inRange(bc, 0.01, 2)) return `Palier ${i + 1} : BC attendu entre 0.01 et 2.`;
+    if (!inRange(v, 1, 1500)) return `Palier ${i + 1} : vitesse attendue entre 1 et 1500 m/s.`;
+    rows.push({ v, bc });
+  }
+  if (rows.length === 1) return 'Un seul palier : ajoute-en un second, ou vide-le pour revenir au BC unique.';
+  if (new Set(rows.map((r) => r.v)).size !== rows.length) return 'Deux paliers ont la même vitesse.';
+  return rows.sort((a, b) => b.v - a.v);
+}
 
 function profileSheet(id) {
   const p = S.profiles.find((x) => x.id === id);
   const body = PF.map(([k, label, type, a, b, hint]) => {
     if (k === 'g') return `<div class="grp">${label}</div>`;
+    if (k === 'bands') return bandsBody(p);
     if (type === 'text') return fld(label, k, p[k], { mode: 'text' });
-    if (type === 'sel') return `<label class="fld"><span class="fl">${label}</span><span class="fi"><select name="${k}">${a.map((o) => `<option${p[k] === o ? ' selected' : ''}>${o}</option>`).join('')}</select></span></label>`;
+    if (type === 'sel') {
+      const opts = a.map((o) => (Array.isArray(o) ? o : [o, o]));      // « valeur » ou [valeur, libellé]
+      return `<label class="fld"><span class="fl">${label}</span><span class="fi"><select name="${k}">${opts.map(([v, l]) => `<option value="${v}"${(p[k] ?? opts[0][0]) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></span>${hint ? `<small>${hint}</small>` : ''}</label>`;
+    }
     return fld(label, k, p[k], { unit: type, hint });
   }).join('') + `<label class="chk"><span>J'ai mesuré la hauteur de lunette</span><input type="checkbox" name="sightOk"${p.sightOk ? ' checked' : ''}></label>`;
   sheet({
@@ -585,6 +698,7 @@ function profileSheet(id) {
       const n = { ...p };
       for (const [k, label, type, a, b] of PF) {
         if (k === 'g') continue;
+        if (k === 'bands') { const r = readBands(fd); if (typeof r === 'string') return r; n.bcBands = r; continue; }
         if (type === 'text') { n[k] = String(fd.get(k)).trim() || p[k]; continue; }
         if (type === 'sel') { n[k] = fd.get(k); continue; }
         const v = num(fd.get(k));
@@ -604,7 +718,7 @@ const A = {
   dist: (d) => { S.dist = Math.min(2000, Math.max(5, S.dist + Number(d.d))); },
   setDist: (d) => { S.dist = Number(d.v); },
   distEdit: distSheet, wind: windSheet, site: siteSheet, range: rangeSheet, cols: colsSheet,
-  reticle: reticleSheet, exportSheet, doExport, backup: backupSheet, doBackup,
+  reticle: reticleSheet, coriolis: coriolisSheet, exportSheet, doExport, backup: backupSheet, doBackup,
   src: (d) => {
     if (d.v === 'manual') { S.weather.src = 'manual'; wx.err = ''; wx.note = ''; }
     else if (S.weather.src !== 'gps') refreshWx();
