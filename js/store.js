@@ -15,7 +15,8 @@ export function czProfile() {
     sightCm: 5.0, sightOk: false,
     zeroDist: 50, zeroT: 15, zeroP: 1000, zeroRH: 78,
     spin: 'off',            // dérive gyroscopique : 'off' | 'right' (rayures à droite) | 'left'
-    bcBands: []             // multi-BC : [{ v (m/s), bc }], vide = BC unique (voir bandsOf)
+    bcBands: [],            // multi-BC : [{ v (m/s), bc }], vide = BC unique (voir bandsOf)
+    dragCurve: []           // courbe de traînée perso : [{ m (Mach), cd }], vide = G1/G7 (voir curveOf) ; prime sur le BC et les paliers
   };
 }
 
@@ -81,6 +82,64 @@ export function checkBands(raw, name = '') {
   return out.sort((a, b) => b.v - a.v);
 }
 
+// ---------------------------------------------------------------- courbe de traînée personnalisée
+export const MIN_CURVE = 5, MAX_CURVE = 200;
+const NUM = /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/;
+const toNum = (t) => (NUM.test(t) ? parseFloat(t.replace(',', '.')) : NaN);     // strict : « 0.5abc » n'est pas un nombre
+
+// Texte collé ou lu dans un fichier → [{ m, cd }] triés par Mach, ou Error en français (avec le numéro de ligne).
+// Une paire « Mach Cd » par ligne ; séparateurs : espaces, tabulation, « ; », « , » (CSV, décimales avec un point) ; décimale « , » ou « . ».
+// Ignorés : lignes vides, commentaires (# ou //) et une ligne d'en-tête (« Mach ; Cd »). Rien n'est deviné : une ligne douteuse est refusée.
+export function parseCurve(text) {
+  const lines = String(text ?? '').split(/\r\n|\r|\n/), rows = [];
+  let header = true;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || /^(#|\/\/)/.test(line)) continue;
+    const raw = /[;\t]/.test(line) ? line.split(/[;\t]/) : /\s/.test(line) ? line.split(/\s*,\s+|\s+/) : line.split(',');
+    const parts = raw.map((t) => t.trim()).filter(Boolean);
+    const m = parts.length === 2 ? toNum(parts[0]) : NaN, cd = parts.length === 2 ? toNum(parts[1]) : NaN;
+    if (Number.isNaN(m) || Number.isNaN(cd)) {
+      if (header && parts.length && parts.every((t) => Number.isNaN(toNum(t)))) { header = false; continue; }     // en-tête
+      throw new Error(`Ligne ${i + 1} : deux nombres attendus (Mach puis Cd), « ${line.slice(0, 30)} » n'est pas lisible.`);
+    }
+    header = false;
+    if (!(m >= 0 && m <= 6)) throw new Error(`Ligne ${i + 1} : Mach attendu entre 0 et 6.`);
+    if (!(cd >= 0.01 && cd <= 2)) throw new Error(`Ligne ${i + 1} : Cd attendu entre 0.01 et 2.`);
+    rows.push({ m, cd, line: i + 1 });
+  }
+  if (rows.length < MIN_CURVE) throw new Error(`Il faut au moins ${MIN_CURVE} points (Mach, Cd) pour une courbe : ${rows.length} lu${rows.length > 1 ? 's' : ''}.`);
+  if (rows.length > MAX_CURVE) throw new Error(`${MAX_CURVE} points au maximum (${rows.length} lus).`);
+  rows.sort((a, b) => a.m - b.m);
+  for (let i = 1; i < rows.length; i++) if (rows[i].m === rows[i - 1].m) throw new Error(`Mach ${rows[i].m} en double (lignes ${rows[i - 1].line} et ${rows[i].line}).`);
+  return rows.map(({ m, cd }) => ({ m, cd }));
+}
+
+// Courbe d'un fichier (entrée non fiable) → liste propre triée par Mach, [] si absente, ou Error en français.
+export function checkCurve(raw, name = '') {
+  if (raw === undefined || raw === null || (Array.isArray(raw) && raw.length === 0)) return [];
+  const who = `Profil « ${name} » : `;
+  if (!Array.isArray(raw) || raw.length < MIN_CURVE || raw.length > MAX_CURVE) throw new Error(`${who}courbe de traînée illisible (${MIN_CURVE} à ${MAX_CURVE} points).`);
+  const out = raw.map((r) => {
+    if (!r || !fin(r.m, 0, 6) || !fin(r.cd, 0.01, 2)) throw new Error(`${who}point de la courbe de traînée invalide (Mach 0–6, Cd 0.01–2).`);
+    return { m: r.m, cd: r.cd };
+  }).sort((a, b) => a.m - b.m);
+  if (out.some((r, i) => i && r.m === out[i - 1].m)) throw new Error(`${who}deux points de la courbe ont le même Mach.`);
+  return out;
+}
+
+// Courbe utilisable d'un profil : valide (au moins MIN_CURVE points, Mach distincts) ou rien. Triée par Mach.
+export function curveOf(p) {
+  const a = Array.isArray(p.dragCurve) ? p.dragCurve.filter((r) => r && fin(r.m, 0, 6) && fin(r.cd, 0.01, 2)).map((r) => ({ m: r.m, cd: r.cd })).sort((x, y) => x.m - y.m) : [];
+  return a.length >= MIN_CURVE && a.length <= MAX_CURVE && a.every((r, i) => !i || r.m > a[i - 1].m) ? a : [];
+}
+
+// Ce que la courbe couvre, pour prévenir quand le calcul sortirait de la table (le Cd de l'extrémité serait alors repris tel quel).
+export function curveInfo(points, machMuzzle) {
+  const lo = points[0].m, hi = points[points.length - 1].m;
+  return { n: points.length, lo, hi, aboveTop: machMuzzle > hi, noSubsonic: lo > 0.8 };
+}
+
 // Valide et normalise un fichier importé (entrée non fiable) → état complet, ou lève une Error en français.
 export function sanitize(raw) {
   const d = raw && raw.app === 'balistique' && raw.data ? raw.data : raw;
@@ -99,6 +158,7 @@ export function sanitize(raw) {
     q.sightOk = !!q.sightOk;
     if (!SPINS.includes(q.spin)) throw new Error(`Profil « ${q.name} » : réglage de dérive gyroscopique inconnu.`);
     q.bcBands = checkBands(q.bcBands, q.name);
+    q.dragCurve = checkCurve(q.dragCurve, q.name);
     return q;
   });
   const folders = Array.isArray(d.folders) && d.folders.length ? d.folders.slice(0, 50).map((f, i) => {
@@ -162,9 +222,9 @@ export function coriolisOf(state) {
 
 // Profil « terrain » → profil du moteur (unités SI).
 export function toEngine(p) {
-  const IN = 0.0254, bands = bandsOf(p);
+  const IN = 0.0254, bands = bandsOf(p), curve = curveOf(p);
   return {
-    drag: bands.length ? { model: p.bcModel, bands } : { model: p.bcModel, bc: p.bc }, v0: p.v0, tRef: p.vTemp, tempSens: p.tempSens,
+    drag: curve.length ? { curve: curve.map((r) => [r.m, r.cd]) } : bands.length ? { model: p.bcModel, bands } : { model: p.bcModel, bc: p.bc }, v0: p.v0, tRef: p.vTemp, tempSens: p.tempSens,
     sightHeight: p.sightCm / 100, mass: p.massG / 1000, diameter: p.diaMm / 1000, length: p.lenMm / 1000,
     twist: p.twistIn * IN, spin: p.spin === 'right' ? 1 : p.spin === 'left' ? -1 : 0, click: { value: p.clickVal, unit: p.clickUnit },
     zero: { dist: p.zeroDist, atm: { T: p.zeroT, P: p.zeroP, RH: p.zeroRH } }

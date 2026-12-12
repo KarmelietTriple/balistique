@@ -122,7 +122,7 @@ const C0 = 340.294;                     // vitesse du son standard de la bibliot
 const cases3 = JSON.parse(readFileSync(new URL('./xcheck-step3.json', import.meta.url)));
 const mk3 = (c) => ({
   ...mk(c), twist: Math.abs(c.twist_in) * IN, spin: c.twist_in < 0 ? -1 : 1,
-  drag: c.bands ? { model: c.drag, bands: c.bands.map(([bc, m]) => ({ bc, v: m * C0 })) } : { model: c.drag, bc: c.bc }
+  drag: c.curve ? { curve: c.curve } : c.bands ? { model: c.drag, bands: c.bands.map(([bc, m]) => ({ bc, v: m * C0 })) } : { model: c.drag, bc: c.bc }
 });
 for (const c of cases3) {
   const p = mk3(c), z = B.makeZero(p);
@@ -223,6 +223,29 @@ for (const c of cases3) {
   const pz = (pp) => ({ ...pp, zero: { ...pp.zero, dist: 900 } });
   const zFar = B.makeZero(pz(multi([{ v: 600, bc: 0.23 }, { v: 1, bc: 0.20 }]))), zFar1 = B.makeZero(pz(one(0.23))), zFarL = B.makeZero(pz(one(0.20)));
   check(zA.theta === z1.theta && zFar.theta > zFar1.theta && zFar.theta < zFarL.theta, 'le zéro utilise aussi les paliers (zéro à 900 m entre les deux BC uniques ; à 100 m identique)');
+}
+
+
+// Courbe de traînée personnalisée : identités exactes (indépendantes de toute bibliothèque)
+console.log('\nE. Courbe de traînée personnalisée : identités exactes');
+{
+  const { G7 } = await import('../js/drag-tables.js');
+  const p = mk(byName['308 G7 standard']), A = { T: 15, P: 1013.25, RH: 0 }, cnd = { atm: A, wind: { speed: 0, dir: 0 }, eps: 0 };
+  const sd = B.sectionalDensity(p.mass, p.diameter), bc = 0.218;
+  const withCurve = (curve) => ({ ...p, drag: { curve } }), run = (pp, D) => B.shot(pp, B.makeZero(pp), cnd, D);
+  const asCd = G7.map(([m, cd]) => [m, cd * sd / bc]);                       // Cd réel d'une balle de BC 0.218 vs G7
+  const same = (a, b) => ['elev', 'wind', 'v', 't'].every((k) => Math.abs(a[k] - b[k]) <= 1e-9 * Math.max(1, Math.abs(b[k])));
+  check([100, 500, 1000].every((D) => same(run(withCurve(asCd), D), run(p, D))), 'table G7 convertie en Cd réel (× m/d² / BC) = le même résultat que « G7 + BC 0.218 » (100, 500, 1000 m)', `sd = ${sd.toFixed(4)} lb/in²`);
+  const half = asCd.map(([m, cd]) => [m, cd / 2]);
+  check(same(run(withCurve(half), 800), run({ ...p, drag: { model: 'G7', bc: 2 * bc } }, 800)), 'Cd divisé par 2 = BC multiplié par 2');
+  const junk = { curve: asCd, model: 'G1', bc: 0.05, bands: [{ v: 600, bc: 0.9 }, { v: 1, bc: 0.1 }] };
+  check(same(run({ ...p, drag: junk }, 1000), run(withCurve(asCd), 1000)), 'la courbe prime sur le modèle, le BC et les paliers');
+  const clip = asCd.filter(([m]) => m >= 0.6 && m <= 2.2), ext = [[0, clip[0][1]], ...clip, [5, clip.at(-1)[1]]];
+  check(same(run(withCurve(clip), 1000), run(withCurve(ext), 1000)) && run(withCurve(clip), 1000).ok, 'hors de la table, le Cd de l\'extrémité est repris (table 0.6–2.2 = table prolongée à plat de 0 à 5)', `${clip.length} points`);
+  const up = run(withCurve(asCd.map(([m, cd]) => [m, cd * 1.1])), 1000), mid = run(withCurve(asCd), 1000);
+  check(up.elev > mid.elev && up.v < mid.v, 'Cd +10 % → plus de chute et moins de vitesse à 1000 m', `${mid.elev.toFixed(2)} → ${up.elev.toFixed(2)} mrad`);
+  const far = (curve) => B.makeZero({ ...withCurve(curve), zero: { ...p.zero, dist: 900 } }).theta;
+  check(far(asCd.map(([m, cd]) => [m, cd * 1.1])) > far(asCd), 'le zéro utilise aussi la courbe (zéro à 900 m : Cd +10 % → il faut relever davantage le canon)');
 }
 
 console.log(`\n${total - fails}/${total} contrôles réussis${fails ? ' — ' + fails + ' ÉCHEC(S)' : ''}`);

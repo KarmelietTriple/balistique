@@ -531,6 +531,110 @@ console.log('\n11. Étape 3 : Coriolis, dérive gyroscopique, multi-BC');
   await small.close();
 }
 
+// ------------------------------------------------------------------ 12. courbe de traînée personnalisée
+console.log('\n12. Courbe de traînée personnalisée');
+{
+  const SB = await import('../js/store.js'), EB = await import('../js/ballistics.js'), { G7 } = await import('../js/drag-tables.js');
+  const rifle = () => {
+    Object.assign(s.profiles[0], { name: '308 · G7', ammo: 'test', bcModel: 'G7', bc: 0.218, v0: 800, vTemp: 15, massG: 10.89, diaMm: 7.82, lenMm: 31, twistIn: 11, clickVal: 0.1, clickUnit: 'mrad', sightCm: 4, sightOk: true, zeroDist: 100, zeroT: 15, zeroP: 1013.25, zeroRH: 0 });
+    s.weather = { T: 15, P: 1013.25, RH: 0, at: Date.now(), src: 'manual' }; s.dist = 1000; s.unit = 'mrad'; s.wind = { speed: 0, dir: 0 }; s.azimuth = null;
+  };
+  const { ctx, page, net } = await open();
+  await patchState(page, rifle);
+  const vals = async () => (await page.locator('.big .val').allInnerTexts()).map((t) => parseFloat(t.replace('−', '-')));
+  const base = await vals();
+  const e0 = SB.toEngine((await state(page)).profiles[0]), sd = EB.sectionalDensity(e0.mass, e0.diameter);
+  // Cd réel d'une balle de BC G7 0.218 : table G7 × (m/d²) / BC. Doit redonner EXACTEMENT les chiffres du profil « G7 + BC ».
+  const g7txt = G7.map(([m, cd]) => `${m} ${cd * sd / 0.218}`).join('\n');
+  const openProfile = async () => { await tab(page, 'plus'); await page.click('[data-act=editProfile]'); await page.waitForSelector('dialog [name=curve]'); };
+  const submit = () => page.click('dialog button[type=submit]');
+  const err = () => text(page, 'dialog .err');
+  const note = () => text(page, 'dialog #curveNote');
+
+  await openProfile();
+  check(/COURBE DE TRAÎNÉE PERSONNALISÉE/.test(await text(page, 'dialog')) && (await page.locator('dialog [name=curve]').inputValue()) === '' && /Aucune courbe/.test(await note()), 'fiche du profil : zone « courbe de traînée » vide, note « Aucune courbe »');
+  check(await noOverflow(page), 'fiche du profil avec la zone de courbe : pas de débordement (390 px)'); await shot(page, '23-profil-courbe');
+
+  // --- saisie : note en direct, refus avec message, la feuille reste ouverte
+  await page.fill('dialog [name=curve]', '0.5 0.15\n0.9 0.17\n1 0.4');
+  check(/au moins 5 points/.test(await note()), 'note en direct : moins de 5 points signalé', await note());
+  await submit();
+  check(/^Courbe de traînée : .*au moins 5 points/.test(await err()) && (await page.locator('dialog[open]').count()) === 1, 'enregistrer avec 3 points : refusé, la feuille reste ouverte');
+  await page.fill('dialog [name=curve]', '0.5 0.15\n0.9 x\n1 0.4\n1.5 0.38\n2 0.33');
+  check(/Ligne 2/.test(await note()), 'note en direct : la ligne illisible est désignée (ligne 2)', await note());
+  await submit(); check(/Ligne 2/.test(await err()), 'enregistrer avec une ligne illisible : refusé avec le numéro de ligne');
+  await page.fill('dialog [name=curve]', '0.5 0.15\n0.9 0.17\n1 0.4\n1.5 0.38\n2 0.33');
+  check(/5 points · Mach 0\.5 à 2 · V0 ≈ Mach 2\.35\..*dépasse la table.*Mach 2/.test(await note()), 'note en direct : table qui s\'arrête avant la vitesse initiale → avertissement', await note());
+  check((await state(page)).profiles[0].dragCurve === undefined || (await state(page)).profiles[0].dragCurve.length === 0, 'rien n\'est enregistré tant qu\'on n\'a pas validé');
+  await page.press('dialog [name=curve]', 'End'); await page.press('dialog [name=curve]', 'Enter');
+  check((await page.locator('dialog[open]').count()) === 1 && (await page.locator('dialog [name=curve]').inputValue()).endsWith('\n'), 'Entrée dans la zone de saisie : nouvelle ligne, pas d\'envoi du formulaire');
+
+  // --- table G7 convertie en Cd réel : mêmes chiffres que « G7 + BC »
+  await page.fill('dialog [name=curve]', g7txt);
+  check(new RegExp(`${G7.length} points · Mach 0 à 5 · V0 ≈ Mach 2\\.35\\.$`).test(await note()), 'table complète : « N points · Mach 0 à 5 », aucun avertissement', await note());
+  await submit(); await page.waitForSelector('dialog[open]', { state: 'detached' }).catch(() => {});
+  let st = await state(page);
+  check(st.profiles[0].dragCurve.length === G7.length && st.profiles[0].dragCurve[0].m === 0 && Object.keys(st.profiles[0].dragCurve[0]).sort().join() === 'cd,m', 'courbe enregistrée dans le profil (Mach, Cd)', `${st.profiles[0].dragCurve.length} points`);
+  check(new RegExp(`courbe perso \\(${G7.length} pts\\)`).test(await text(page, '.screen')), 'Plus : le profil indique « courbe perso (N pts) »');
+  await tab(page, 'tir');
+  const same = await vals();
+  check(same[0] === base[0] && same[1] === base[1], 'écran Tir : la table G7 en Cd réel donne exactement les chiffres de « G7 + BC 0.218 »', `${same.join(' / ')} contre ${base.join(' / ')} mrad`);
+  const card = await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button');
+  check(new RegExp(`Courbe de traînée perso : ${G7.length} points`).test(card), 'carte « Inclus dans les corrections » : courbe perso', card.replace(/\n/g, ' | '));
+
+  // --- une vraie courbe différente : l'écran = le moteur ; la courbe prime sur les paliers
+  const coarse = [[0.5, 0.15], [0.9, 0.17], [1, 0.4], [1.5, 0.38], [2, 0.33], [2.5, 0.3], [3, 0.29]];
+  await patchState(page, () => { s.profiles[0].dragCurve = [[0.5, 0.15], [0.9, 0.17], [1, 0.4], [1.5, 0.38], [2, 0.33], [2.5, 0.3], [3, 0.29]].map(([m, cd]) => ({ m, cd })); s.profiles[0].bcBands = [{ v: 700, bc: 0.3 }, { v: 400, bc: 0.25 }]; });
+  const cv = await vals(), S3 = await state(page), e3 = SB.toEngine(S3.profiles[0]);
+  const exp = EB.shot(e3, EB.makeZero(e3), { atm: { T: S3.weather.T, P: S3.weather.P, RH: S3.weather.RH }, wind: S3.wind, eps: 0 }, S3.dist);
+  check(e3.drag.curve && !e3.drag.bands && cv[0] === Math.abs(+exp.elev.toFixed(2)) && cv[0] !== base[0], 'autre courbe (avec des paliers aussi saisis) : l\'écran Tir affiche exactement le résultat du moteur, calculé avec la courbe', `${cv[0]} mrad contre ${base[0]} avec G7 + BC`);
+  const card2 = await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button');
+  check(/Courbe de traînée perso : 7 points/.test(card2) && !/BC par vitesse/.test(card2), 'la courbe prime : la carte n\'annonce pas les paliers', card2.replace(/\n/g, ' | '));
+  await tab(page, 'tableau'); await page.click('[data-act=exportSheet]');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('dialog [data-kind=csv][data-how=download]')]);
+  const cp = join(SHOTS || '/tmp', 'e2e-courbe.csv'); await dl.saveAs(cp);
+  const csv = readFileSync(cp, 'utf8');
+  check(/inclus : courbe de traînée perso/.test(csv.split('\r\n')[1]) && !/BC par vitesse/.test(csv), 'CSV : la deuxième ligne annonce la courbe de traînée perso', csv.split('\r\n')[1]);
+  await page.click('dialog [data-act=closeSheet]');
+
+  // --- lecture d'un fichier : CSV avec en-tête, « ; » et décimale « , »
+  await openProfile();
+  const fileTxt = 'Mach;Cd\n' + coarse.map(([m, cd]) => `${String(m).replace('.', ',')};${String(cd).replace('.', ',')}`).join('\r\n') + '\r\n';
+  await page.setInputFiles('dialog #curveFile', { name: 'lapua.csv', mimeType: 'text/csv', buffer: Buffer.from(fileTxt) });
+  await page.waitForFunction(() => document.querySelector('dialog [name=curve]').value.includes('Mach;Cd'));
+  check(/^7 points · Mach 0\.5 à 3 · V0 ≈ Mach 2\.35\./.test(await note()) && !(await err()), 'fichier CSV (en-tête, « ; », décimale « , ») : la zone est remplie et la note le lit', await note());
+  await page.setInputFiles('dialog #curveFile', { name: 'gros.txt', mimeType: 'text/plain', buffer: Buffer.alloc(120e3, '1 ') });
+  await page.waitForFunction(() => document.querySelector('dialog .err').textContent !== '');
+  check(/trop volumineux/.test(await err()) && /^7 points/.test(await note()), 'fichier trop gros : refusé, la saisie en cours est conservée');
+  await page.fill('dialog [name=curve]', ''); await submit(); await page.waitForSelector('dialog[open]', { state: 'detached' }).catch(() => {});
+  st = await state(page);
+  check(st.profiles[0].dragCurve.length === 0 && st.profiles[0].bcBands.length === 2, 'zone vidée puis enregistrée : plus de courbe (les paliers redeviennent actifs)');
+  await tab(page, 'tir');
+  check(/BC par vitesse : 2 paliers/.test(await text(page, 'text=Inclus dans les corrections >> xpath=ancestor::button')), 'écran Tir : les paliers sont de nouveau annoncés');
+
+  // --- sauvegarde, ancien profil, retour au départ
+  await patchState(page, () => { s.profiles[0].bcBands = []; s.profiles[0].dragCurve = [[0.5, 0.15], [0.9, 0.17], [1, 0.4], [1.5, 0.38], [2, 0.33]].map(([m, cd]) => ({ m, cd })); });
+  const bk = await page.evaluate(async () => {
+    const { exportData, sanitize } = await import('./js/store.js');
+    const S = JSON.parse(localStorage.getItem('ballistique.v1')), txt = JSON.stringify(exportData(S)), back = sanitize(JSON.parse(txt));
+    return { same: JSON.stringify(back.profiles[0]) === JSON.stringify(S.profiles[0]), n: back.profiles[0].dragCurve.length };
+  });
+  check(bk.same && bk.n === 5, 'sauvegarde : la courbe fait l\'aller-retour sans changement');
+  await patchState(page, () => { delete s.profiles[0].dragCurve; });
+  const old = await vals();
+  await openProfile();
+  check(old[0] === base[0] && (await page.locator('dialog [name=curve]').inputValue()) === '' && /Aucune courbe/.test(await note()), 'profil enregistré avant la courbe : mêmes chiffres que G7 + BC, zone vide');
+  await ctx.close();
+
+  // --- petit écran (320 px)
+  const small = await browser.newContext({ viewport: { width: 320, height: 640 }, serviceWorkers: 'block' });
+  const pg = await small.newPage(); await pg.goto(BASE); await pg.waitForSelector('nav'); await tab(pg, 'plus');
+  await pg.click('[data-act=editProfile]'); await pg.waitForSelector('dialog [name=curve]');
+  await pg.fill('dialog [name=curve]', g7txt); await pg.locator('dialog #curveNote').scrollIntoViewIfNeeded();
+  check(await noOverflow(pg), 'fiche du profil avec une longue courbe : pas de débordement à 320 px'); await shot(pg, '24-profil-courbe-320');
+  await small.close();
+}
+
 console.log(`\n${problems.length ? 'Erreurs de page :\n  ' + problems.join('\n  ') + '\n' : ''}`);
 check(problems.length === 0, 'aucune erreur JavaScript ni erreur console pendant tout le parcours');
 await browser.close(); server.close();

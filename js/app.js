@@ -3,7 +3,7 @@ import * as B from './ballistics.js';
 import * as W from './weather.js';
 import * as RET from './reticle.js';
 import * as X from './export.js';
-import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, MAX_BANDS, THEME_META } from './store.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, curveOf, parseCurve, curveInfo, MAX_BANDS, MIN_CURVE, MAX_CURVE, THEME_META } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
@@ -44,8 +44,9 @@ const sideTxt = (K, D, mrad) => partTxt(K, D, mrad, 'à droite', 'à gauche');
 const vertTxt = (K, D, mrad) => partTxt(K, D, mrad, 'plus haut', 'plus bas');
 // Ce qui entre dans les corrections au-delà du BC unique, du vent et de l'angle de site, avec la part de chaque effet à la distance affichée.
 function advLines(K, s) {
-  const out = [], D = S.dist, nb = bandsOf(K.p).length;
-  if (nb) out.push({ t: `BC par vitesse : ${nb} paliers` });
+  const out = [], D = S.dist, nc = curveOf(K.p).length, nb = bandsOf(K.p).length;
+  if (nc) out.push({ t: `Courbe de traînée perso : ${nc} points` });
+  else if (nb) out.push({ t: `BC par vitesse : ${nb} paliers` });
   if (K.e.spin && s.ok) out.push({ t: `Dérive gyroscopique : ${sideTxt(K, D, s.spin)}` });
   if (K.ci.active && s.ok) {
     const n = K.shot(D, { ...K.cond, coriolis: undefined });
@@ -55,7 +56,7 @@ function advLines(K, s) {
   return out;
 }
 // Étiquettes pour les exports (le tableau imprimé doit dire ce qui y est compris ; jamais la latitude).
-const advTags = (K) => [...(bandsOf(K.p).length ? ['BC par vitesse'] : []), ...(K.e.spin ? ['dérive gyroscopique'] : []), ...(K.ci.active ? ['Coriolis'] : [])];
+const advTags = (K) => [...(curveOf(K.p).length ? ['courbe de traînée perso'] : bandsOf(K.p).length ? ['BC par vitesse'] : []), ...(K.e.spin ? ['dérive gyroscopique'] : []), ...(K.ci.active ? ['Coriolis'] : [])];
 const valSize = (s) => (s.length <= 2 ? 80 : s.length === 3 ? 64 : s.length === 4 ? 52 : s.length === 5 ? 42 : 36);
 const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : `il y a ${Math.floor(m / 60)} h`; };
 
@@ -279,7 +280,7 @@ function viewPlus() {
     const e = toEngine(p), sgv = B.stability(e, { T: p.zeroT, P: p.zeroP, RH: p.zeroRH }), act = p.id === S.activeId;
     return `<div class="card" style="${act ? 'border:2px solid var(--tx)' : ''}"><div class="row"><button class="grow" data-act="activate" data-id="${p.id}" style="background:none;border:0;padding:0;text-align:left;min-height:48px" aria-pressed="${act}">
       <b style="font-size:17px">${esc(p.name)}</b>${act ? ' <span class="badge" style="margin-left:6px">ACTIF</span>' : ''}<br>
-      <span class="sub">${esc(p.ammo)} · ${bandsOf(p).length ? `${p.bcModel} multi-BC ×${bandsOf(p).length}` : `${p.bcModel} ${p.bc}`} · ${p.v0} m/s · zéro ${p.zeroDist} m</span><br>
+      <span class="sub">${esc(p.ammo)} · ${curveOf(p).length ? `courbe perso (${curveOf(p).length} pts)` : bandsOf(p).length ? `${p.bcModel} multi-BC ×${bandsOf(p).length}` : `${p.bcModel} ${p.bc}`} · ${p.v0} m/s · zéro ${p.zeroDist} m</span><br>
       <span class="sub mono" style="font-size:12px">stabilité Sg ${sgv.toFixed(2)}${sgv < 1.3 ? ' — insuffisante' : ''}${p.spin === 'right' || p.spin === 'left' ? ' · dérive gyro ' + (p.spin === 'right' ? 'à droite' : 'à gauche') : ''}${p.sightOk ? '' : ' · hauteur de lunette à confirmer'}</span></button>
       <button class="btn sm" data-act="editProfile" data-id="${p.id}">Modifier</button></div></div>`;
   }).join('');
@@ -302,11 +303,11 @@ function viewPlus() {
   <button class="card link" data-act="backup"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Sauvegarde et restauration</b><span class="sub">Profils, cibles et réglages dans un fichier JSON</span></span>${chev}</button>
   <div class="grp">À PROPOS</div>
   <div class="card sub" style="line-height:1.5">
-    <b style="color:var(--tx)">Balistique v1.2 · étape 3 (sans Bluetooth)</b><br>
-    Moteur : traînée G1/G7 (BC unique ou par vitesse), intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre, Coriolis et dérive gyroscopique (désactivés par défaut). Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
+    <b style="color:var(--tx)">Balistique v1.3 · étape 3 (sans Bluetooth)</b><br>
+    Moteur : traînée G1/G7 (BC unique ou par vitesse) ou courbe Mach / Cd personnalisée, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre, Coriolis et dérive gyroscopique (désactivés par défaut). Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
     Météo par position, export (PNG, CSV, sauvegarde) et réticule générique.<br>
     Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies.<br>
-    Pas encore inclus : Bluetooth (Kestrel) et courbe de traînée personnalisée. Vérifie toujours les corrections au tir réel.
+    Pas encore inclus : Bluetooth (Kestrel). Vérifie toujours les corrections au tir réel.
   </div>
 </div>`;
 }
@@ -640,7 +641,7 @@ function pickSheet(kind) {
 
 const PF = [
   ['g', 'PROFIL'], ['name', 'Nom du profil', 'text'], ['ammo', 'Munition', 'text'],
-  ['g', 'BALISTIQUE'], ['bcModel', 'Modèle de traînée', 'sel', ['G1', 'G7']], ['bc', 'Coefficient balistique (BC)', 'lb/in²', 0.01, 2, 'Ignoré si des paliers sont renseignés dans « BC par vitesse » plus bas.'],
+  ['g', 'BALISTIQUE'], ['bcModel', 'Modèle de traînée', 'sel', ['G1', 'G7']], ['bc', 'Coefficient balistique (BC)', 'lb/in²', 0.01, 2, 'Ignoré si une courbe de traînée ou des paliers sont renseignés plus bas.'],
   ['v0', 'Vitesse initiale V0', 'm/s', 50, 1500], ['vTemp', 'Température de mesure de V0', '°C', -40, 60],
   ['tempSens', 'Sensibilité de la poudre', 'm/s par °C', -5, 5, '0 = désactivée. Ajoute (ou retire) cette vitesse par degré d\'écart avec la température de mesure.'],
   ['g', 'BALLE'], ['massG', 'Masse', 'g', 0.1, 60], ['diaMm', 'Diamètre', 'mm', 2, 20], ['lenMm', 'Longueur', 'mm', 2, 100],
@@ -651,6 +652,7 @@ const PF = [
   ['clickVal', "Valeur d'un clic", '', 0.01, 5], ['clickUnit', 'Unité du clic', 'sel', ['mrad', 'moa']],
   ['sightCm', "Hauteur de la lunette (axe du canon → centre de la lunette)", 'cm', 0.5, 20, '1 cm d\'erreur ≈ 1 clic à 100 m.'],
   ['g', 'BC PAR VITESSE (FACULTATIF)'], ['bands'],
+  ['g', 'COURBE DE TRAÎNÉE PERSONNALISÉE (FACULTATIF)'], ['curve'],
   ['g', 'ZÉRO'], ['zeroDist', 'Distance du zéro', 'm', 5, 1000], ['zeroT', 'Température au zéro', '°C', -40, 60],
   ['zeroP', 'Pression au zéro (station)', 'hPa', 300, 1100], ['zeroRH', 'Humidité au zéro', '%', 0, 100]
 ];
@@ -661,6 +663,28 @@ function bandsBody(p) {
   let h = `<p class="sub" style="margin:0;line-height:1.4">Si le fabricant donne plusieurs BC selon la vitesse : chaque BC vaut à partir de sa vitesse, vers le bas, jusqu'au palier suivant ; sous le plus bas seuil, le dernier BC continue de s'appliquer. Il en faut au moins deux (${MAX_BANDS} au maximum), sinon laisse tout vide. Le modèle (G1 ou G7) est celui choisi plus haut.</p>`;
   for (let i = 0; i < MAX_BANDS; i++) h += `<div class="two">${fld(`Palier ${i + 1} : BC`, `b${i}bc`, rows[i] ? rows[i].bc : '')}${fld('à partir de', `b${i}v`, rows[i] ? rows[i].v : '', { unit: 'm/s' })}</div>`;
   return h;
+}
+// Courbe perso : une ligne « Mach  Cd » par point (voir parseCurve dans store.js).
+const curveText = (p) => curveOf(p).map((r) => `${r.m} ${r.cd}`).join('\n');
+function curveBody(p) {
+  return `<p class="sub" style="margin:0;line-height:1.4">Si tu as la courbe réelle de ta balle (mesures radar Doppler du fabricant) : une ligne par point, « Mach  Cd », de ${MIN_CURVE} à ${MAX_CURVE} points. Elle remplace le BC et les paliers ; le modèle G1/G7 n'est alors pas utilisé.</p>
+    <label class="fld"><span class="fl">Points de la courbe (Mach  Cd)</span><span class="fi"><textarea name="curve" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="0.50  0.15&#10;0.90  0.17&#10;1.00  0.40&#10;1.50  0.38&#10;2.00  0.33">${esc(curveText(p))}</textarea></span>
+      <small>Séparateurs : espace, tabulation, « ; » ou CSV. Décimale « . » ou « , ». Les lignes vides, les commentaires (#) et une ligne d'en-tête sont ignorés.</small></label>
+    <label class="fld"><span class="fl">…ou lire un fichier (.csv, .txt)</span><span class="fi"><input type="file" id="curveFile" accept=".csv,.txt,.tsv,text/plain,text/csv" style="font-size:14px;font-family:inherit"></span></label>
+    <p class="sub" id="curveNote" role="status" style="margin:0;line-height:1.4"></p>
+    <p class="sub" style="margin:0;line-height:1.4;font-size:12px">Le Cd est le vrai coefficient de traînée de la balle, rapporté à sa section π·d²/4 (pas un BC, pas un facteur G1/G7). Ordre de grandeur d'une balle de match : 0.12–0.16 sous Mach 0.8, 0.35–0.45 à Mach 1, 0.28–0.38 à Mach 2. Entre deux points : interpolation linéaire ; hors de la table : le Cd du point d'extrémité est repris.</p>`;
+}
+// Texte et avertissements affichés sous la zone de saisie (retour : { t, warn }).
+function curveNote(text, p, v0) {
+  if (!text.trim()) return { t: 'Aucune courbe : le BC (ou les paliers) est utilisé.' };
+  let pts;
+  try { pts = parseCurve(text); } catch (e) { return { t: e.message, warn: true }; }
+  const mu = B.muzzle(toEngine({ ...p, v0: inRange(v0, 50, 1500) ? v0 : p.v0 }), { T: p.zeroT, P: p.zeroP, RH: p.zeroRH }), mach = mu.v / mu.c;
+  const info = curveInfo(pts, mach);
+  const w = [];
+  if (info.aboveTop) w.push(`V0 dépasse la table (qui s'arrête à Mach ${info.hi}) : le dernier Cd est repris au-dessus.`);
+  if (info.noSubsonic) w.push(`La table commence à Mach ${info.lo} : en dessous, le premier Cd est repris tel quel.`);
+  return { t: `${info.n} points · Mach ${info.lo} à ${info.hi} · V0 ≈ Mach ${fx(mach, 2)}.${w.length ? ' ' + w.join(' ') : ''}`, warn: w.length > 0 };
 }
 // Lit les lignes de paliers du formulaire → liste triée, ou message d'erreur.
 function readBands(fd) {
@@ -684,6 +708,7 @@ function profileSheet(id) {
   const body = PF.map(([k, label, type, a, b, hint]) => {
     if (k === 'g') return `<div class="grp">${label}</div>`;
     if (k === 'bands') return bandsBody(p);
+    if (k === 'curve') return curveBody(p);
     if (type === 'text') return fld(label, k, p[k], { mode: 'text' });
     if (type === 'sel') {
       const opts = a.map((o) => (Array.isArray(o) ? o : [o, o]));      // « valeur » ou [valeur, libellé]
@@ -693,12 +718,36 @@ function profileSheet(id) {
   }).join('') + `<label class="chk"><span>J'ai mesuré la hauteur de lunette</span><input type="checkbox" name="sightOk"${p.sightOk ? ' checked' : ''}></label>`;
   sheet({
     title: 'Profil', body,
+    onOpen: (form) => {
+      const area = form.elements.curve, note = form.querySelector('#curveNote'), file = form.querySelector('#curveFile');
+      const draw = () => {
+        const r = curveNote(area.value, p, num(form.elements.v0.value));
+        note.textContent = r.t; note.style.color = r.warn ? 'var(--warn)' : '';
+      };
+      area.addEventListener('input', draw); form.elements.v0.addEventListener('input', draw);
+      file.addEventListener('change', async () => {                   // le fichier remplit la zone de saisie, rien n'est enregistré avant « Enregistrer »
+        const f = file.files[0], err = form.querySelector('.err'); err.textContent = '';
+        if (!f) return;
+        try {
+          if (f.size > 100e3) throw new Error('Fichier trop volumineux pour une courbe (100 ko au plus).');
+          area.value = await f.text(); draw();
+        } catch (e) { err.textContent = e.message; }
+        file.value = '';
+      });
+      draw();
+    },
     foot: `<button type="button" class="btn" data-act="dupProfile" data-id="${p.id}">Dupliquer</button>${S.profiles.length > 1 ? `<button type="button" class="btn" data-act="delProfile" data-id="${p.id}" style="color:var(--err)">Suppr.</button>` : ''}`,
     onSubmit: (fd) => {
       const n = { ...p };
       for (const [k, label, type, a, b] of PF) {
         if (k === 'g') continue;
         if (k === 'bands') { const r = readBands(fd); if (typeof r === 'string') return r; n.bcBands = r; continue; }
+        if (k === 'curve') {
+          const t = String(fd.get('curve') ?? '');
+          if (!t.trim()) { n.dragCurve = []; continue; }
+          try { n.dragCurve = parseCurve(t); } catch (e) { return `Courbe de traînée : ${e.message}`; }
+          continue;
+        }
         if (type === 'text') { n[k] = String(fd.get(k)).trim() || p[k]; continue; }
         if (type === 'sel') { n[k] = fd.get(k); continue; }
         const v = num(fd.get(k));

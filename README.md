@@ -3,14 +3,15 @@
 Application web installable, en français, pour Chrome sur Android. Aucune dépendance, aucune étape de
 build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne hors-ligne une fois installée.
 
-## État : étape 3 faite, sauf le Bluetooth
+## État : étape 3 faite, y compris la courbe de traînée perso, sauf le Bluetooth
 
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Moteur G1/G7 validé sur les références Strelok ; écrans Tir, Cibles, Tableau ; profils ; vent ; angle de site ; thèmes sombre / rouge / e-ink | **faite** |
 | 2 | Météo par position, export (PNG, CSV, sauvegarde), réticule générique | **faite** |
 | 3 | Coriolis, dérive gyroscopique, multi-BC (BC par vitesse) | **faite** (voir « Étape 3 ») |
-| 3 bis | Bluetooth (Kestrel) ; courbe de traînée personnalisée (table Mach / Cd) | à faire |
+| 3 bis | Courbe de traînée personnalisée (table Mach / Cd) | **faite** (voir « Courbe de traînée personnalisée ») |
+| 3 ter | Bluetooth (Kestrel) | à faire (testable seulement sur le téléphone) |
 | 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer (l'étape 2 est faite : l'export est prêt) |
 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
@@ -81,7 +82,7 @@ La colonne et la carte DÉRIVE contiennent alors tout : vent + (si activés) Cor
   Les paliers peuvent être saisis dans le désordre ; un seul palier est refusé (c'est le BC du profil).
 * La vitesse comparée aux seuils est celle de la balle **par rapport à l'air**. Le modèle (G1 ou G7) reste commun ; le BC unique du profil est ignoré dès que
   deux paliers sont saisis. Le zéro utilise lui aussi les paliers.
-* Non fait : la courbe de traînée personnalisée (table Mach / Cd, type radar Doppler). Le point d'entrée est `makeDrag` dans `js/ballistics.js`.
+* La courbe de traînée personnalisée (table Mach / Cd, type radar Doppler) est décrite dans la rubrique suivante.
 
 **Où ça se voit.** Écran Tir : une carte « Inclus dans les corrections » (absente tant que rien n'est actif) donne la part de chaque effet à la distance affichée.
 Écran Tableau : les effets compris sont listés sous le titre, sur l'image PNG et dans le CSV (jamais la latitude).
@@ -95,6 +96,28 @@ La colonne et la carte DÉRIVE contiennent alors tout : vent + (si activés) Cor
 * Formules exactes sans traînée (BC 10⁶) : déviation ω·sin(lat)·D·T et Eötvös ω·cos(lat)·D·T à 1.5 % près ; signes, symétries, nullité à l'équateur et au pôle.
 * Multi-BC : le palier bas n'a aucun effet tant que la vitesse reste au-dessus du seuil (identique à l'octet près), résultat entre les deux BC uniques, ordre de saisie sans effet.
 * Contrôle de la validation elle-même : dix modifications volontaires du moteur (signes des termes de Coriolis, sin/cos, exposant de Litz, seuil de palier, palier inversé, Coriolis dans le zéro, Coriolis ignoré) font toutes échouer au moins un test ; seul le terme de Coriolis le long de la trajectoire (< 0.003 m/s, sans effet mesurable) n'est détectable par aucun test.
+
+## Courbe de traînée personnalisée — ce qui a été fait
+
+Fiche du profil → « Courbe de traînée personnalisée (facultatif) ». Pour une balle dont tu as la courbe **réelle** (mesures radar Doppler du fabricant).
+* **Saisie** : une ligne par point, « Mach  Cd », de 5 à 200 points, collés dans la zone de saisie ou lus depuis un fichier (.csv, .txt, 100 ko au plus). Séparateurs : espaces,
+  tabulation, « ; » ou CSV avec virgule ; décimale « . » ou « , » ; lignes vides, commentaires (`#`, `//`) et ligne d'en-tête ignorés. Rien n'est deviné : une ligne douteuse
+  est refusée avec son numéro, et rien n'est enregistré tant que la saisie n'est pas valide. Les points peuvent être dans le désordre (triés par Mach).
+* **Convention du Cd** : le vrai coefficient de traînée de la balle, rapporté à sa section π·d²/4. Ce n'est ni un BC ni un facteur relatif au G1/G7. Le moteur n'utilise alors
+  que la masse et le diamètre du profil (densité sectionnelle m/d²) ; le BC et le modèle G1/G7 du profil ne servent plus. Ordre de grandeur d'une balle de match : 0.12–0.16 sous
+  Mach 0.8, 0.35–0.45 à Mach 1, 0.28–0.38 à Mach 2.
+* **Interpolation linéaire** entre les points ; hors de la table, le Cd du point d'extrémité est repris tel quel. Une note sous la zone de saisie dit combien de points, quelle
+  plage de Mach et où se situe V0 : elle prévient si V0 dépasse la table ou si la table ne descend pas jusqu'au subsonique.
+* **Priorité** : courbe > paliers de BC > BC unique. Le zéro utilise lui aussi la courbe. Écran Tir (carte « Inclus dans les corrections »), tableau, PNG et CSV l'indiquent.
+* Désactivée par défaut (zone vide) ; un profil ou une sauvegarde d'avant cette version se lit sans changement.
+
+**Validation.**
+* Recoupement avec `py_ballisticcalc` 3.1.1 (`test/xcheck-step3.json`, régénérable avec `test/gen_xcheck.py` ; les anciens cas restent identiques à l'octet près) : courbe de 55 points
+  à forme variable (.308), courbe grossière de 23 points (6.5), courbe + Coriolis + vent oblique. Vitesse ≤ 0.06 %, hauteur ≤ 0.05 MOA, dérive ≤ 0.001 MOA : l'interpolation linéaire suffit.
+* Identités exactes : la table G7 × (m/d²) / BC redonne exactement « G7 + BC » (100, 500, 1000 m) ; Cd ÷ 2 = BC × 2 ; la courbe prime sur modèle, BC et paliers ; table tronquée = table
+  prolongée à plat ; Cd + 10 % = plus de chute et moins de vitesse ; le zéro à 900 m suit la courbe.
+* Interface (Chromium) : la table G7 convertie, collée dans la feuille, donne exactement les chiffres du profil « G7 + BC » ; l'écran Tir affiche exactement le résultat du moteur ;
+  lecture d'un CSV (en-tête, « ; », décimale « , »), fichier trop gros, refus avec numéro de ligne, 320 px sans débordement.
 
 ## Étape 4 (à cadrer) — onglet « Terrain » : croquis du champ de tir depuis une photo
 
@@ -158,7 +181,7 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
 
 ## Validation du moteur
 
-`node test/validate.mjs` (64 contrôles) :
+`node test/validate.mjs` (73 contrôles) :
 
 * **A. Tes références Strelok** (CZ457, G1 0.132, V0 330 m/s, zéro 50 m, 15 °C / 1000 hPa / 78 %) :
   vitesses à ≤ 0.15 m/s, hauteurs à ≤ 0.06 MOA (Strelok arrondit à 0.1), 100 m = 22 clics,
@@ -169,15 +192,16 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
   avec vent oblique, soit 0.3 % de la correction), effet du vent ≤ 0.02 MOA.
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
 * **D. Étape 3** (38 contrôles) : Coriolis, dérive gyroscopique, multi-BC, détail dans la rubrique **Validation** de l'étape 3.
+* **E. Courbe de traînée personnalisée** (9 contrôles) : recoupement `py_ballisticcalc` (3 cas, dans la partie D) et identités exactes, voir la rubrique suivante.
 
-`node test/modules.mjs` (99 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+`node test/modules.mjs` (121 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
 délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
 (aller-retour, fichiers invalides ou hostiles), réglages de l'étape 3 (profils d'avant l'étape 3, paliers invalides, Coriolis actif seulement si tout est connu,
-sauvegarde sans la latitude), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
+sauvegarde sans la latitude), courbe de traînée (lecture du texte collé ou du fichier, refus avec numéro de ligne, priorité courbe > paliers > BC, sauvegarde), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
 
-`node test/e2e.mjs` (118 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
+`node test/e2e.mjs` (142 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
 échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px), et l'étape 3 (feuille Coriolis avec GPS simulé,
-paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude). `SHOTS=dossier` enregistre des captures.
+paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude), la courbe de traînée (saisie, note en direct, import de fichier, mêmes chiffres que G7 + BC). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.
@@ -204,7 +228,7 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
 * Le zéro est purement vertical (comme JBM, Strelok, Applied Ballistics) et la dérive affichée est celle de la balle par rapport à l'axe du canon. Si tu règles aussi la
   dérive en zérotant, Coriolis et la dérive gyroscopique sont déjà absorbés à la distance du zéro et comptés en trop d'autant : négligeable pour un .308 à 100 m
   (≤ 0.03 mrad), 0.075 mrad (0.8 clic) pour un .22 LR zéroté à 50 m avec la dérive gyroscopique activée.
-* Pas de courbe de traînée personnalisée (table Mach / Cd) : reste à faire avec le Bluetooth.
+* La courbe de traînée personnalisée n'a pas de lien avec une base de données de balles : le Cd se saisit ou se lit depuis un fichier fourni par toi.
 * Le Bluetooth (Kestrel) reste à faire et n'est pas testable sans l'appareil ; la mesure d'angle de site par capteur n'a pas pu être
   testée hors du téléphone (saisie manuelle possible ; bouton « ± signe » si le sens est inversé).
 * La réponse réelle d'Open-Meteo n'a pas pu être testée depuis l'environnement de développement (réseau restreint) : la requête et le
@@ -218,7 +242,7 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
 ```
 index.html  manifest.webmanifest  sw.js
 css/app.css            thèmes et mise en page
-js/ballistics.js       moteur (atmosphère, traînée G1/G7 et multi-BC, RK4 3D avec Coriolis, zéro, tir, dérive gyroscopique, stabilité) — sans DOM
+js/ballistics.js       moteur (atmosphère, traînée G1/G7, multi-BC et courbe Mach / Cd, RK4 3D avec Coriolis, zéro, tir, dérive gyroscopique, stabilité) — sans DOM
 js/drag-tables.js      tables G1 et G7
 js/store.js            profils (dont dérive gyroscopique et paliers de BC), état (dont réglage Coriolis), sauvegarde locale, import validé d'une sauvegarde
 js/weather.js          météo par position (Open-Meteo, vent → repère du tireur) — sans DOM
