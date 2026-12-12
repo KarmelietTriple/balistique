@@ -2,13 +2,15 @@
 //   W. météo par position (Open-Meteo, fetch simulé)   R. réticule générique
 //   X. export CSV                                      S. sauvegarde / restauration
 //   E. étape 3 : réglages (dérive gyroscopique, paliers de BC, Coriolis) et leur sauvegarde
+//   G. étape 4 : Terrain (géométrie pixel → direction, étalonnage, relevés, dessins SVG, sauvegarde des relevés)
 //   P. cohérence du service worker (fichiers en cache)
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import * as B from '../js/ballistics.js';
 import * as W from '../js/weather.js';
 import * as R from '../js/reticle.js';
 import * as X from '../js/export.js';
-import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, parseCurve, checkCurve, curveOf, curveInfo, MIN_CURVE, MAX_CURVE, THEMES, THEME_META } from '../js/store.js';
+import * as T from '../js/terrain.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, parseCurve, checkCurve, curveOf, curveInfo, checkSurvey, MAX_SURVEYS, MIN_CURVE, MAX_CURVE, THEMES, THEME_META } from '../js/store.js';
 
 let fails = 0, total = 0;
 const check = (ok, label, detail = '') => {
@@ -313,6 +315,181 @@ console.log('\nT. Thèmes');
   const colour = THEMES.filter((t) => t !== 'eink');       // l'e-ink est monochrome par conception
   check(colour.every((t) => hex6(V[t].up) !== hex6(V[t].sd)), 'HAUT et DÉRIVE ont une couleur différente dans chaque thème en couleur', colour.length + ' thèmes');
   check(sanitize({ v: 1, profiles: [czProfile()], theme: 'marine' }).theme === 'marine' && sanitize({ v: 1, profiles: [czProfile()], theme: 'neon' }).theme === 'dark', 'sauvegarde : thème connu conservé, inconnu → sombre');
+}
+
+// ------------------------------------------------------------------ G. Terrain (étape 4)
+console.log('\nG. Terrain (étape 4)');
+const rng = (a) => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+{
+  const at = (a, b, g, rot = 0) => T.attitude({ alpha: a, beta: b, gamma: g }, rot);
+  const is = (o, h, p, r) => near(o.heading, h, 1e-6) && near(o.pitch, p, 1e-6) && near(o.roll, r, 1e-6);
+  const show = (o) => `${o.heading.toFixed(2)}° / ${o.pitch.toFixed(2)}° / ${o.roll.toFixed(2)}°`;
+  // Cas calculés à la main (convention W3C : x droite, y haut, z vers l'utilisateur ; la caméra arrière regarde vers −z)
+  check(is(at(0, 90, 0), 0, 0, 0) && is(at(270, 90, 0), 90, 0, 0) && is(at(180, 90, 0), 180, 0, 0) && is(at(90, 90, 0), 270, 0, 0),
+    'appareil debout : α = 0, 270, 180, 90° → cap nord, est, sud, ouest (le cap est 360° − α)', [at(0, 90, 0), at(270, 90, 0), at(180, 90, 0), at(90, 90, 0)].map((o) => o.heading.toFixed(0)).join(', '));
+  check(is(at(0, 100, 0), 0, 10, 0) && is(at(0, 80, 0), 0, -10, 0), 'penché en arrière de 10° (β = 100°) : la visée monte de 10° ; en avant (β = 80°) : elle descend');
+  check(near(at(0, 0, 0).pitch, -90, 1e-6) && near(at(0, 180, 0).pitch, 90, 1e-6), 'à plat écran vers le haut : la caméra regarde vers le bas (−90°) ; écran vers le bas : vers le haut');
+  check(is(at(90, 80, -90), 0, 0, 10), 'appareil debout vers le nord, côté droit relevé de 10° : roulis +10°', show(at(90, 80, -90)));
+  check(is(at(90, 0, -90, 90), 0, 0, 0) && near(at(90, 0, -90, 0).roll, 90, 1e-6) && is(at(270, 0, 90, 270), 0, 0, 0),
+    'écran en paysage (rotation 90° ou 270°) : cap et roulis justes ; sans la rotation d\'écran on lirait 90° de roulis', show(at(90, 0, -90, 90)));
+  const rnd = rng(7); let worst = 0;
+  for (let i = 0; i < 300; i++) {
+    const o = { alpha: rnd() * 360, beta: rnd() * 360 - 180, gamma: rnd() * 180 - 90 }, rot = [0, 90, 180, 270][i % 4], R = T.sensorMatrix(o), a = T.attitude(o, rot), F = T.frame(a), th = rot * Math.PI / 180;
+    const mul = (v) => [0, 1, 2].map((k) => R[k][0] * v[0] + R[k][1] * v[1] + R[k][2] * v[2]);
+    const want = { f: mul([0, 0, -1]), right: mul([Math.cos(th), -Math.sin(th), 0]), up: mul([Math.sin(th), Math.cos(th), 0]) };
+    for (const k of ['f', 'right', 'up']) for (let j = 0; j < 3; j++) worst = Math.max(worst, Math.abs(F[k][j] - want[k][j]));
+  }
+  check(worst < 1e-9, 'attitude → repère de la caméra : identique à la matrice des capteurs (300 orientations, 4 rotations d\'écran)', `écart ${worst.toExponential(1)}`);
+  const R2 = T.sensorMatrix({ alpha: 33, beta: 71, gamma: -12 }), cols = [0, 1, 2].map((j) => [R2[0][j], R2[1][j], R2[2][j]]);
+  check(cols.every((c) => near(Math.hypot(...c), 1, 1e-12)) && near(cols[0][0] * cols[1][0] + cols[0][1] * cols[1][1] + cols[0][2] * cols[1][2], 0, 1e-12), 'matrice des capteurs : orthonormée');
+}
+{
+  const sv = { w: 1600, h: 1200, fov: 66, heading: 90, pitch: 0, roll: 0 }, fo = T.focalPx(1600, 1200, 66);
+  const c = T.aim(sv, 0.5, 0.5), re = T.aim(sv, 1, 0.5), le = T.aim(sv, 0, 0.5), up = T.aim(sv, 0.5, 0), dn = T.aim(sv, 0.5, 1);
+  check(near(c.az, 90, 1e-9) && near(c.el, 0, 1e-9), 'le centre de la photo est dans la direction du cap', `${c.az.toFixed(3)}°, ${c.el.toFixed(3)}°`);
+  check(near(re.az, 90 + 33, 1e-9) && near(le.az, 90 - 33, 1e-9), 'bord droit : cap + fov/2 (à droite = sens horaire), bord gauche : cap − fov/2', `${re.az.toFixed(2)}°, ${le.az.toFixed(2)}°`);
+  check(up.el > 0 && dn.el < 0 && near(up.el, -dn.el, 1e-9) && near(up.el, Math.atan(600 / fo) * 180 / Math.PI, 1e-9), 'haut de la photo : site positif ; bas : négatif ; symétrique', `${up.el.toFixed(2)}°`);
+  const por = { w: 900, h: 1600, fov: 66, heading: 0, pitch: 0, roll: 0 };
+  check(near(T.aim(por, 0.5, 0).el, 33, 1e-9), 'photo en portrait : le champ de vision est celui du grand côté (haut de l\'image à fov/2)');
+  check(near(T.aim({ ...sv, pitch: 10 }, 0.5, 0.5).el, 10, 1e-9) && T.aim({ ...sv, pitch: 10 }, 0.5, 0.3).el > 10, 'appareil incliné de 10° : le centre est à 10° de site, et plus haut dans l\'image = plus haut');
+  check(T.aim({ ...sv, roll: 10 }, 1, 0.5).el > 3 && T.aim({ ...sv, roll: -10 }, 1, 0.5).el < -3 && T.aim({ ...sv, roll: 10 }, 0, 0.5).el < -3, 'roulis +10° : le côté droit de l\'image est plus haut que l\'horizon, le gauche plus bas');
+  const rnd = rng(11); let worst = 0, n = 0;
+  for (let i = 0; i < 500; i++) {
+    const s2 = { w: rnd() < 0.5 ? 1600 : 900, h: rnd() < 0.5 ? 1200 : 1600, fov: 40 + rnd() * 50, heading: rnd() * 360, pitch: rnd() * 120 - 60, roll: rnd() * 60 - 30 };
+    const u = rnd(), v = rnd(), a = T.aim(s2, u, v), p = T.project(s2, a.az, a.el);
+    if (!p) continue; n++; worst = Math.max(worst, Math.abs(p.u - u), Math.abs(p.v - v));
+  }
+  check(n > 400 && worst < 1e-9, 'pixel → direction → pixel : retour exact (500 relevés au hasard)', `${n} cas, écart ${worst.toExponential(1)}`);
+  check(T.project(sv, 270, 0) === null && T.project(sv, 90, 89.9) !== undefined, 'une direction derrière l\'appareil n\'a pas de pixel (null)');
+}
+{
+  const p = T.place(100, 0, 0), q = T.place(100, 90, 30), r = T.place(200, 180, -10);
+  check(near(p.ground, 100, 1e-9) && near(p.north, 100, 1e-9) && near(p.east, 0, 1e-9) && near(p.h, 0, 1e-9), 'cible au nord à site 0 : à 100 m devant, aucun dénivelé');
+  check(near(q.ground, 100 * Math.cos(Math.PI / 6), 1e-9) && near(q.h, 50, 1e-9) && near(q.east, q.ground, 1e-9) && near(q.north, 0, 1e-9), 'D = 100 m à l\'est et +30° : distance horizontale D·cos(site) = 86.6 m, dénivelé D·sin(site) = +50 m', `${q.ground.toFixed(1)} m, ${q.h.toFixed(1)} m`);
+  check(r.north < 0 && r.h < 0 && near(Math.hypot(r.ground, r.h), 200, 1e-9), 'au sud, en contrebas : au sud et plus bas ; la distance mesurée est conservée');
+}
+// ---- relevé synthétique : cibles à des positions connues, retrouvées à partir de leurs seuls pixels
+{
+  const rnd = rng(2026); let worst = 0, worstTap = 0, cnt = 0;
+  for (let i = 0; i < 300; i++) {
+    const sv = { w: i % 2 ? 1600 : 900, h: i % 2 ? 1200 : 1600, fov: 55 + rnd() * 25, heading: rnd() * 360, pitch: rnd() * 30 - 15, roll: rnd() * 10 - 5, marks: [] };
+    for (let k = 0; k < 5; k++) {
+      const az = sv.heading + rnd() * 30 - 15, el = sv.pitch + rnd() * 14 - 7, D = 40 + rnd() * 360, truth = T.place(D, az, el), px = T.project(sv, az, el);
+      if (!px || px.u < 0 || px.u > 1 || px.v < 0 || px.v > 1) continue;
+      const rec = (g) => { const u = Math.round(px.u * g) / g, v = Math.round(px.v * g) / g, a = T.aim(sv, u, v), q = T.place(D, a.az, a.el); return Math.hypot(q.east - truth.east, q.north - truth.north, q.h - truth.h) / D; };
+      worst = Math.max(worst, rec(10000)); worstTap = Math.max(worstTap, rec(390)); cnt++;       // 10000 = valeur enregistrée ; 390 = un toucher sur un écran de 390 px
+    }
+  }
+  check(cnt > 1000 && worst < 0.001, `${cnt} cibles à positions connues retrouvées à ± 0.1 % (pixels enregistrés)`, `pire écart ${(worst * 100).toFixed(3)} % de la distance`);
+  check(worstTap < 0.02, 'idem avec la précision d\'un toucher du doigt (1 px d\'un écran de 390 px) : ± 2 %', `pire écart ${(worstTap * 100).toFixed(2)} %`);
+}
+{
+  const base = { w: 1600, h: 1200, fov: 66, heading: 120, pitch: 3, roll: 1, marks: [] }, tg = [[100, 105, 2], [150, 125, -3], [200, 135, 1]].map(([D, az, el]) => ({ D, az, el, px: T.project(base, az, el) }));
+  const pos = (sv) => tg.map((t) => { const a = T.aim(sv, t.px.u, t.px.v); return { a, p: T.place(t.D, a.az, a.el) }; });
+  const ref = pos(base), d = (L, i, j) => Math.hypot(L[i].p.east - L[j].p.east, L[i].p.north - L[j].p.north, L[i].p.h - L[j].p.h);
+  const wrongHead = pos({ ...base, heading: base.heading + 8 }), sep = (L) => L[2].a.az - L[0].a.az;
+  check([[0, 1], [0, 2], [1, 2]].every(([i, j]) => near(d(ref, i, j), d(wrongHead, i, j), 1e-9)), 'cap faux de 8° : le croquis tourne mais les distances entre cibles ne changent pas');
+  const wrongFov = pos({ ...base, fov: 66 * 1.03 });
+  check(Math.abs(sep(wrongFov) / sep(ref) - 1) < 0.04, 'champ de vision faux de 3 % : l\'écart angulaire entre cibles change de moins de 4 %', `${((sep(wrongFov) / sep(ref) - 1) * 100).toFixed(1)} %`);
+  const wrongPitch = pos({ ...base, pitch: base.pitch + 1 }), shifts = ref.map((r, i) => wrongPitch[i].a.el - r.a.el);
+  check(shifts.every((x) => Math.abs(x - 1) < 0.06), 'inclinaison fausse de 1° : tous les angles de site se décalent d\'environ 1° (≈ ± 1° annoncé)', shifts.map((x) => x.toFixed(2)).join(', '));
+}
+// ---- étalonnage du champ de vision
+{
+  const A = { u: 0.15, v: 0.4 }, B = { u: 0.85, v: 0.55 }, ang = T.angleBetween(1600, 1200, 70, A, B);
+  check(near(T.calibrateFov(1600, 1200, A, B, ang), 70, 1e-6), 'étalonnage : le champ de vision de 70° est retrouvé à partir de l\'angle entre deux points', `${ang.toFixed(3)}° → ${T.calibrateFov(1600, 1200, A, B, ang).toFixed(5)}°`);
+  check(near(T.angleOfSize(2, 100), 1.1459, 1e-3) && near(T.angleOfSize(10, 10), 53.13, 1e-2), 'angle d\'un objet de 2 m à 100 m : 1.146° (≈ 20 mrad) ; de 10 m à 10 m : 53.13°');
+  check(Number.isNaN(T.calibrateFov(1600, 1200, A, B, 0.5)) && Number.isNaN(T.calibrateFov(1600, 1200, A, B, 120)) && Number.isNaN(T.calibrateFov(1600, 1200, A, B, 0)) && Number.isNaN(T.calibrateFov(1600, 1200, A, B, NaN)), 'angle impossible (trop petit, trop grand, nul, vide) → NaN : rien n\'est deviné');
+  const truth = { w: 1600, h: 1200, fov: 70, heading: 10, pitch: 0, roll: 0, marks: [] }, px = T.project(truth, 20, 2), wrong = T.place(100, ...Object.values(T.aim({ ...truth, fov: 60 }, px.u, px.v)));
+  const fixed = T.calibrateFov(1600, 1200, T.project(truth, -10, 0), T.project(truth, 30, 0), 40), good = T.aim({ ...truth, fov: fixed }, px.u, px.v);
+  check(near(fixed, 70, 1e-6) && near(good.az, 20, 1e-6) && Math.abs(T.aim({ ...truth, fov: 60 }, px.u, px.v).az - 20) > 0.5, 'avec le bon champ de vision, la cible est retrouvée ; avec 60° au lieu de 70°, elle est décalée de plus de 0.5°', `${wrong.east.toFixed(1)} m contre ${good.az.toFixed(3)}°`);
+}
+// ---- lissage des capteurs
+{
+  const s = T.smooth([{ heading: 359, pitch: 1, roll: -1 }, { heading: 1, pitch: 2, roll: 1 }, { heading: 0, pitch: 3, roll: 0 }]);
+  check(s && (near(s.heading, 0, 1e-6) || near(s.heading, 360, 1e-6)) && near(s.pitch, 2, 1e-9) && near(s.roll, 0, 1e-9) && s.n === 3, 'moyenne de lectures : 359°, 1° et 0° donnent 0° (moyenne circulaire, pas 120°)', s && s.heading.toFixed(3));
+  check(near(T.smooth([{ heading: 10, pitch: 0, roll: 0 }, { heading: 10, pitch: 0, roll: 0 }]).spread, 0, 1e-9) && T.smooth([{ heading: 10, pitch: 0, roll: 0 }, { heading: 16, pitch: 0, roll: 0 }]).spread > 2.9 && T.smooth([]) === null, 'dispersion : nulle si immobile, 3° pour deux lectures écartées de 6° ; aucune lecture → null');
+  check(Math.abs(Math.abs(T.smooth([{ heading: 0, pitch: 0, roll: 179 }, { heading: 0, pitch: 0, roll: -179 }]).roll) - 180) < 1e-6, 'roulis voisin de ±180° : moyenne circulaire aussi');
+}
+// ---- textes et pas « ronds »
+{
+  check(T.signed(3.24) === '+3.2' && T.signed(-3.26) === '−3.3' && T.signed(0) === '0.0' && T.signed(-0.04) === '0.0' && T.signed(12.5, 0) === '+13', 'signe et décimales : +3.2, −3.3, 0.0 (jamais −0.0)');
+  check(T.bearing(87) === '87° (est)' && T.bearing(359.6) === '0° (nord)' && T.bearing(-90) === '270° (ouest)', 'cap en degrés et point cardinal', `${T.bearing(87)}, ${T.bearing(359.6)}`);
+  check(T.niceStep(150, 5) === 50 && T.niceStep(10, 5) === 2 && T.niceStep(3, 5) === 1 && T.niceStep(1000, 4) === 500 && T.niceStep(0.8, 4) === 0.2 && T.niceStep(60, 5) === 20, 'pas des graduations : 1, 2 ou 5 × 10^k', [150, 10, 3, 1000, 0.8, 60].map((x) => T.niceStep(x, x === 1000 || x === 0.8 ? 4 : 5)).join(', '));
+}
+// ---- dessins
+{
+  const sv = { w: 1600, h: 1200, fov: 66, heading: 90, pitch: 0, roll: 0, marks: [] };
+  const tgs = [{ id: 'a', name: 'Gong 1', dist: 100 }, { id: 'b', name: 'Gong 2', dist: 150 }, { id: 'c', name: 'Cible <img src=x onerror=alert(1)>', dist: 220 }];
+  const mk = (id, az, el) => { const p = T.project(sv, az, el); return { tid: id, u: p.u, v: p.v }; };
+  const full = { ...sv, marks: [mk('a', 90, 0), mk('b', 80, 3), mk('c', 100, -2)] }, pts = T.points(full, tgs);
+  check(pts.length === 3 && pts.map((p) => p.id).join() === 'a,b,c' && near(pts[0].az, 90, 1e-6) && near(pts[1].el, 3, 1e-6), 'points : cibles placées, triées par distance, avec cap et site retrouvés');
+  check(T.points({ ...full, marks: [...full.marks, { tid: 'zz', u: 0.5, v: 0.5 }] }, tgs).length === 3 && T.points({ ...full, marks: [] }, tgs).length === 0 && T.points({ ...full, marks: undefined }, tgs).length === 0, 'une cible supprimée de la liste disparaît du croquis ; sans cible placée : liste vide');
+  const bad = (s) => /NaN|undefined|Infinity|\[object/.test(s);
+  const top = T.topView(full, pts), prof = T.profile(pts);
+  check(!bad(top) && !bad(prof) && /^<svg /.test(top) && /<\/svg>$/.test(top) && (top.match(/class="pt"/g) || []).length === 3 && (prof.match(/class="pt"/g) || []).length === 3, 'vue de dessus et profil : un repère par cible, aucun NaN ni undefined');
+  const circ = [...top.matchAll(/<circle class="pt" data-id="(\w+)" data-x="([-\d.]+)" data-y="([-\d.]+)" cx="([-\d.]+)" cy="([-\d.]+)"/g)].map((m) => ({ id: m[1], x: +m[2], y: +m[3], cx: +m[4], cy: +m[5] }));
+  const root = top.match(/data-scale="([\d.]+)" data-cx="([\d.]+)" data-cy="([\d.]+)"/), sc = +root[1];
+  check(circ.length === 3 && near(circ[0].x, 0, 0.01) && near(circ[0].y, 100, 0.01), 'cap de la photo vers le haut : la cible dans l\'axe est à x = 0, y = 100 m', `${circ[0].x}, ${circ[0].y}`);
+  check(circ[1].x < 0 && circ[2].x > 0, 'à gauche de l\'axe : la cible à 80° (cap 90°) ; à droite : celle à 100°');
+  check(circ.every((c) => near((c.cx - +root[2]) / sc, c.x, 0.05) && near((+root[3] - c.cy) / sc, c.y, 0.05)), 'position à l\'écran = position en mètres × échelle (aucune déformation)');
+  const north = T.topView({ ...sv, heading: 90, marks: [mk('a', 90, 0)] }, T.points({ ...sv, marks: [mk('a', 90, 0)] }, tgs)), arrow = north.match(/<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)" stroke="var\(--tx\)" stroke-width="2"/);
+  check(arrow && near(+arrow[3] - +arrow[1], -28, 0.05) && near(+arrow[4] - +arrow[2], 0, 0.05), 'cap 90° (est) : la flèche du nord pointe vers la gauche de la vue (le nord est à gauche quand on regarde l\'est)');
+  check(!/<img/.test(top) && /&lt;img/.test(top) && !/<img/.test(prof) && !bad(T.topView(sv, [])) && !bad(T.profile([])), 'le nom d\'une cible est échappé dans les dessins ; aucun point : dessins vides mais valides');
+  check(!/var\(/.test(T.topView(full, pts, { pal: T.PAL_PRINT })) && !/var\(/.test(T.profile(pts, { pal: T.PAL_PRINT })) && /var\(--tx\)/.test(top) && /fill="#fff"/.test(T.profile(pts, { pal: T.PAL_PRINT })), 'palette d\'impression : fond blanc, aucune variable CSS ; palette écran : variables des thèmes');
+  const titled = T.profile(pts, { pal: T.PAL_PRINT, title: 'Profil — test', notes: ['ligne 1', 'ligne 2'] });
+  check(/Profil — test/.test(titled) && /ligne 2/.test(titled) && +titled.match(/viewBox="0 0 360 (\d+)"/)[1] > +prof.match(/viewBox="0 0 360 (\d+)"/)[1], 'titre et notes ajoutés pour l\'export : l\'image est plus haute');
+  const two = T.topView(sv, T.points({ ...sv, marks: [mk('a', 90, 0), mk('b', 90.2, 0)] }, [{ id: 'a', name: 'Gong 1', dist: 100 }, { id: 'b', name: 'Gong 2', dist: 101 }]));
+  const ys = [...two.matchAll(/<text x="[\d.]+" y="([\d.]+)"[^>]*font-weight="600">Gong/g)].map((m) => +m[1]);
+  check(ys.length === 2 && Math.abs(ys[0] - ys[1]) >= 12, 'deux cibles quasi superposées : leurs étiquettes ne se chevauchent pas', ys.join(' / '));
+  // profil : échelle verticale
+  const flat = [{ id: 'a', name: 'A', dist: 100, ground: 100, h: 0.6 }, { id: 'b', name: 'B', dist: 150, ground: 150, h: -0.4 }], steep = [{ id: 'a', name: 'A', dist: 100, ground: 99, h: 12 }, { id: 'b', name: 'B', dist: 150, ground: 148, h: -25 }];
+  const ex = (s) => +s.match(/data-exag="([\d.]+)"/)[1];
+  check(ex(T.profile(flat)) >= 20 && /exagérée/.test(T.profile(flat)) && ex(T.profile(steep)) <= 2 && ex(T.profile([{ id: 'a', name: 'A', dist: 100, ground: 100, h: 60 }, { id: 'b', name: 'B', dist: 100, ground: 99, h: -60 }])) <= 1, 'profil : terrain presque plat → forte exagération verticale, annoncée ; terrain raide → échelle proche de 1', `${ex(T.profile(flat))} / ${ex(T.profile(steep))}`);
+  const pc = [...T.profile(flat).matchAll(/data-g="([\d.]+)" data-h="([-\d.]+)"/g)].map((m) => [+m[1], +m[2]]);
+  check(pc.length === 2 && pc[0][1] === 0.6 && pc[1][1] === -0.4, 'profil : hauteur relative portée telle quelle par chaque repère');
+}
+// ---- relevés : validation, sauvegarde, lien avec les cibles
+{
+  const sv = (o = {}) => ({ id: 's1', at: 1.7e12, name: 'Relevé du jour', folderId: 'F', spotId: 'P', w: 1600, h: 1200, fov: 66, heading: 87.4, pitch: 1.2, roll: -0.5, src: 'sensors', pos: { lat: 48.85661, lon: 2.35222, acc: 12 }, marks: [{ tid: 't1', u: 0.5, v: 0.4 }], ...o });
+  const ok = checkSurvey(sv());
+  check(ok.id === 's1' && ok.w === 1600 && ok.fov === 66 && near(ok.heading, 87.4) && ok.marks.length === 1 && ok.pos.acc === 12 && ok.src === 'sensors', 'relevé valide : conservé tel quel');
+  const bads = { 'fov hors plage': { fov: 150 }, 'fov nul': { fov: 0 }, 'taille nulle': { w: 0 }, 'cap NaN': { heading: NaN }, 'cap texte': { heading: '90' }, 'inclinaison 120°': { pitch: 120 }, 'roulis infini': { roll: Infinity },
+    'cible hors photo': { marks: [{ tid: 't', u: 1.2, v: 0.5 }] }, 'cible sans nom d\'id': { marks: [{ u: 0.5, v: 0.5 }] }, 'cible NaN': { marks: [{ tid: 't', u: NaN, v: 0.5 }] } };
+  const rej = Object.entries(bads).filter(([, o]) => !throws(() => checkSurvey(sv(o)))).map(([k]) => k);
+  check(rej.length === 0 && throws(() => checkSurvey(null)) && throws(() => checkSurvey('x')), 'relevé invalide (champ de vision, taille, cap, cible hors de la photo…) : refusé avec un message', rej.join(', '));
+  check(near(checkSurvey(sv({ heading: -90 })).heading, 270) && near(checkSurvey(sv({ heading: 450 })).heading, 90), 'cap ramené entre 0° et 360°');
+  check(checkSurvey(sv({ marks: [{ tid: 't1', u: 0.1, v: 0.1 }, { tid: 't1', u: 0.9, v: 0.9 }] })).marks.length === 1 && checkSurvey(sv({ marks: [{ tid: 't1', u: 0.1, v: 0.1 }, { tid: 't1', u: 0.9, v: 0.9 }] })).marks[0].u === 0.9, 'une seule position par cible (la dernière)');
+  const dirty = checkSurvey(sv({ name: 'x'.repeat(200), pos: { lat: 999, lon: 0 }, __proto__: { admin: 1 }, extra: 'x', marks: [{ tid: 't1', u: 0.5, v: 0.4, z: 9 }] }));
+  check(dirty.name.length === 60 && dirty.pos === null && !('extra' in dirty) && !('admin' in dirty) && Object.keys(dirty.marks[0]).sort().join() === 'tid,u,v', 'nom tronqué à 60, position invalide ignorée, champs inconnus écartés');
+  check(checkSurvey(sv({ name: '  ' })).name === 'Relevé' && checkSurvey(sv({ id: '' })).id.length > 3 && checkSurvey(sv({ src: 'x' })).src === 'manual', 'nom vide → « Relevé », identifiant manquant → nouvel identifiant, origine inconnue → manuelle');
+}
+{
+  const st = defaults(), sp = st.folders[0].spots[0], t1 = sp.targets[0];
+  check(Array.isArray(st.surveys) && st.surveys.length === 0 && st.terrain.fov === T.FOV_DEFAULT && T.FOV_DEFAULT === 66, 'état par défaut : aucun relevé, champ de vision 66°');
+  st.surveys.push({ id: 's1', at: Date.now(), name: 'R1', folderId: st.folderId, spotId: st.spotId, w: 1600, h: 1200, fov: 70, heading: 90, pitch: 0, roll: 0, src: 'sensors', pos: { lat: 48.85661, lon: 2.35222, acc: 12 }, marks: [{ tid: t1.id, u: 0.5, v: 0.5 }, { tid: 'inconnue', u: 0.1, v: 0.1 }] });
+  st.terrain.fov = 70; t1.useSketch = true;
+  const ex = exportData(st), json = JSON.stringify(ex);
+  check(ex.data.surveys.length === 1 && !('pos' in ex.data.surveys[0]) && !json.includes('48.85') && !json.includes('2.35222'), 'sauvegarde : les relevés sont inclus mais sans la position GPS du poste de tir', `${json.length} octets`);
+  check(st.surveys[0].pos && st.surveys[0].pos.lat === 48.85661, 'la sauvegarde ne retire pas la position de l\'état en cours');
+  const back = sanitize(JSON.parse(json));
+  check(back.surveys.length === 1 && back.surveys[0].pos === null && back.surveys[0].fov === 70 && back.terrain.fov === 70 && back.folders[0].spots[0].targets[0].useSketch === true && !('useSketch' in back.folders[0].spots[0].targets[1]), 'restauration : relevés, champ de vision et case « utiliser l\'angle du croquis » retrouvés');
+  check(back.surveys[0].marks.length === 1 && back.surveys[0].marks[0].tid === t1.id, 'restauration : seules les cibles qui existent encore gardent leur position sur la photo');
+  const orphan = JSON.parse(json); orphan.data.surveys[0].spotId = 'nulle-part';
+  check(sanitize(orphan).surveys.length === 0, 'restauration : un relevé dont l\'emplacement n\'existe pas est écarté');
+  const wrongFolder = JSON.parse(json); wrongFolder.data.surveys[0].folderId = 'autre';
+  check(sanitize(wrongFolder).surveys.length === 0, 'restauration : un relevé rattaché à un autre dossier que celui de son emplacement est écarté');
+  const dup = JSON.parse(json); dup.data.surveys.push({ ...dup.data.surveys[0] });
+  check(sanitize(dup).surveys.length === 1, 'restauration : deux relevés de même identifiant → un seul');
+  const hostile = JSON.parse(json); hostile.data.surveys[0].fov = 'x';
+  check(throws(() => sanitize(hostile)) && sanitize(JSON.parse(JSON.stringify({ ...ex, data: { ...ex.data, surveys: undefined, terrain: undefined } }))).surveys.length === 0, 'restauration : relevé illisible → fichier refusé ; sauvegarde d\'avant l\'étape 4 → aucun relevé, aucun problème');
+  const many = JSON.parse(json); many.data.surveys = Array.from({ length: MAX_SURVEYS + 40 }, (_, i) => ({ ...many.data.surveys[0], id: 'x' + i }));
+  check(sanitize(many).surveys.length === MAX_SURVEYS, `restauration : ${MAX_SURVEYS} relevés au plus`);
+  check(sanitize({ ...ex, data: { ...ex.data, terrain: { fov: 500 } } }).terrain.fov === 66 && sanitize({ ...ex, data: { ...ex.data, terrain: null } }).terrain.fov === 66, 'restauration : champ de vision invalide → 66°');
+  // lien avec le calcul : angle de site du relevé le plus récent
+  const s1 = back.surveys[0], s2 = { ...s1, id: 's2', at: s1.at + 1000, pitch: 8 }, sid = back.spotId;
+  const a1 = T.sketchSite([s1], sid, t1.id), a2 = T.sketchSite([s1, s2], sid, t1.id);
+  check(a1 && near(a1.site, 0, 1e-6) && a2 && a2.survey.id === 's2' && near(a2.site, 8, 1e-6) && T.sketchSite([s1], sid, 'autre') === null && T.sketchSite([s1], 'autre-emplacement', t1.id) === null, 'lien avec les cibles : le relevé le plus récent qui place la cible donne son angle de site ; sinon null', `${a2 && a2.site.toFixed(2)}°`);
 }
 
 // ------------------------------------------------------------------ P. service worker

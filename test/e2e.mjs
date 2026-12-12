@@ -28,12 +28,14 @@ let fails = 0, total = 0;
 const check = (ok, label, detail = '') => { total++; if (!ok) fails++; console.log(`${ok ? '  ok ' : ' FAIL'}  ${label}${detail ? '  — ' + detail : ''}`); };
 const REPLY = { latitude: 48.86, longitude: 2.35, elevation: 38, current: { time: '2026-12-11T17:30', interval: 900, temperature_2m: 7.24, relative_humidity_2m: 81, surface_pressure: 1008.46, wind_speed_10m: 3.26, wind_direction_10m: 250 } };
 
-const browser = await chromium.launch();
+// caméra factice (motif de test) et autorisation automatique : l'étape 4 se teste sans matériel ; capteurs et GPS sont simulés par les tests
+const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
 const problems = [];
 async function open({ geo = true, offline = false, sw = false, share = false, mock = 'ok' } = {}) {
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 }, acceptDownloads: true, serviceWorkers: sw ? 'allow' : 'block',
-    ...(geo ? { geolocation: { latitude: 48.856613, longitude: 2.352222, accuracy: 25 }, permissions: ['geolocation'] } : {})
+    permissions: ['camera', ...(geo ? ['geolocation'] : [])],
+    ...(geo ? { geolocation: { latitude: 48.856613, longitude: 2.352222, accuracy: 25 } } : {})
   });
   const page = await ctx.newPage();
   const net = { weather: [], other: [] };
@@ -72,7 +74,7 @@ const text = (page, sel) => page.locator(sel).first().innerText();
 console.log('\n1. Démarrage');
 {
   const { ctx, page, net } = await open();
-  check((await page.locator('nav button').count()) === 5, "5 onglets (aucun onglet ajouté : l'étape 4 passera à 6)");
+  check((await page.locator('nav button').count()) === 6 && (await page.locator('nav button').allInnerTexts()).join() === 'Tir,Cibles,Terrain,Tableau,Météo,Plus', '6 onglets : Tir, Cibles, Terrain, Tableau, Météo, Plus');
   check((await text(page, '.card.link')).includes('Saisie manuelle'), 'météo par défaut : saisie manuelle');
   check(net.weather.length === 0 && net.other.length === 0, 'aucune requête réseau au démarrage');
   await shot(page, '01-tir');
@@ -633,6 +635,326 @@ console.log('\n12. Courbe de traînée personnalisée');
   await pg.fill('dialog [name=curve]', g7txt); await pg.locator('dialog #curveNote').scrollIntoViewIfNeeded();
   check(await noOverflow(pg), 'fiche du profil avec une longue courbe : pas de débordement à 320 px'); await shot(pg, '24-profil-courbe-320');
   await small.close();
+}
+
+// ------------------------------------------------------------------ 13. étape 4 : Terrain
+console.log('\n13. Étape 4 : Terrain (caméra factice, capteurs et GPS simulés)');
+const orient = (page, [a, b, g]) => page.evaluate(([x, y, z]) => window.dispatchEvent(new DeviceOrientationEvent('deviceorientationabsolute', { alpha: x, beta: y, gamma: z, absolute: true })), [a, b, g]);
+const lastSurvey = (page) => state(page).then((s) => s.surveys[s.surveys.length - 1]);
+// ouvre le viseur, simule les capteurs (par défaut : debout vers l'est, α = 270°) et déclenche
+async function capture(page, ori = [270, 90, 0]) {
+  await tab(page, 'terrain'); await page.click('[data-act=newSurvey]');
+  await page.waitForSelector('#cam[open]');
+  await page.waitForFunction(() => document.querySelector('#camVideo').videoWidth > 0);
+  for (let i = 0; i < 5; i++) await orient(page, ori);
+  await page.waitForFunction(() => /Cap \d+°/.test(document.querySelector('#camInfo').textContent) && /± \d+ m/.test(document.querySelector('#camGps').textContent));
+  await page.click('#camShoot');
+  await page.waitForSelector('.shot img[src]');
+}
+// touche la photo à l'endroit où apparaît la direction (az, el) ; fov : champ de vision « réel » si différent de celui du relevé
+async function tapAt(page, az, el, fov) {
+  const pos = await page.evaluate(async ({ az, el, fov }) => {
+    const T = await import('./js/terrain.js'), S = JSON.parse(localStorage.getItem('ballistique.v1')), sv = S.surveys[S.surveys.length - 1];
+    return T.project({ ...sv, ...(fov ? { fov } : {}) }, az, el);
+  }, { az, el, fov });
+  const box = await page.locator('.shot').boundingBox();
+  await page.locator('.shot').click({ position: { x: pos.u * box.width, y: pos.v * box.height } });
+}
+const idbKeys = (page) => page.evaluate(() => new Promise((res, rej) => {
+  const r = indexedDB.open('balistique-photos', 1);
+  r.onsuccess = () => { const db = r.result; if (!db.objectStoreNames.contains('photos')) { db.close(); return res([]); } const q = db.transaction('photos').objectStore('photos').getAllKeys(); q.onsuccess = () => { db.close(); res(q.result); }; };
+  r.onerror = () => rej(r.error);
+}));
+const idbBlob = (page, id) => page.evaluate((k) => new Promise((res) => {
+  const r = indexedDB.open('balistique-photos', 1);
+  r.onsuccess = () => { const q = r.result.transaction('photos').objectStore('photos').get(k); q.onsuccess = () => { r.result.close(); res(q.result ? { size: q.result.size, type: q.result.type } : null); }; };
+}), id);
+const pixels = (page, buf) => page.evaluate(async (b64) => {
+  const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+  const d = g.getImageData(0, 0, c.width, c.height).data; let dark = 0, white = 0, green = 0;
+  for (let i = 0; i < d.length; i += 4) { if (d[i] < 60 && d[i + 1] < 60 && d[i + 2] < 60) dark++; else if (d[i] > 250 && d[i + 1] > 250 && d[i + 2] > 250) white++; else if (d[i + 1] > 100 && d[i] < 100) green++; }
+  const last = g.getImageData(0, c.height - 1, c.width, 1).data; let lastWhite = true; for (let i = 0; i < last.length; i += 4) if (last[i] < 250) lastWhite = false;
+  return { w: c.width, h: c.height, dark, white, green, total: d.length / 4, lastWhite };
+}, buf.toString('base64'));
+const saveDl = async (page, sel, name) => { const [dl] = await Promise.all([page.waitForEvent('download'), page.click(sel)]); const p = join(SHOTS || '/tmp', name); await dl.saveAs(p); return { dl, buf: readFileSync(p) }; };
+
+{
+  const { ctx, page, net } = await open({ share: false });
+  await tab(page, 'terrain');
+  check(/Aucun relevé/.test(await text(page, '.screen')) && (await page.locator('[data-act=newSurvey]').count()) === 1 && /66/.test(await text(page, '[data-act=fovSheet]')), 'onglet Terrain : explication, bouton « Nouveau relevé », champ de vision 66°');
+  await shot(page, '30-terrain-vide');
+
+  // --- viseur et capture : capteurs, position, photo en IndexedDB
+  await page.click('[data-act=newSurvey]'); await page.waitForSelector('#cam[open]');
+  await page.waitForFunction(() => document.querySelector('#camVideo').videoWidth > 0);
+  check(await page.evaluate(() => { const v = document.querySelector('#camVideo'); return v.videoWidth >= 320 && !v.paused && !!v.srcObject; }), 'viseur : la caméra arrière démarre (caméra factice)');
+  for (let i = 0; i < 5; i++) await orient(page, [270, 90, 0]);
+  await page.waitForFunction(() => /Cap 90° est/.test(document.querySelector('#camInfo').textContent));
+  check(/Cap 90° est · inclinaison \+?0\.0° · roulis 0\.0°/.test(await text(page, '#camInfo')) && /± 25 m/.test(await text(page, '#camGps')), 'viseur : cap, inclinaison, roulis et précision GPS affichés', `${await text(page, '#camInfo')} | ${await text(page, '#camGps')}`);
+  await shot(page, '31-viseur');
+  await orient(page, [270, 100, 0]); await orient(page, [270, 100, 0]); await orient(page, [270, 100, 0]);
+  await page.waitForFunction(() => /instable/.test(document.querySelector('#camInfo').textContent));
+  check(/instable/.test(await text(page, '#camInfo')), 'viseur : lectures qui varient → « instable »');
+  for (let i = 0; i < 8; i++) await orient(page, [270, 90, 0]);
+  await page.waitForFunction(() => !/instable/.test(document.querySelector('#camInfo').textContent));
+  await page.click('#camShoot'); await page.waitForSelector('.shot img[src]');
+  let sv = await lastSurvey(page);
+  check(sv.src === 'sensors' && Math.abs(sv.heading - 90) < 0.5 && Math.abs(sv.pitch) < 0.5 && Math.abs(sv.roll) < 0.5 && sv.fov === 66 && sv.w <= 1600 && sv.h <= 1600 && sv.marks.length === 0, 'relevé enregistré : cap 90°, inclinaison 0°, roulis 0°, champ 66°, photo ≤ 1600 px', JSON.stringify({ h: sv.heading, p: sv.pitch, r: sv.roll, w: sv.w, hh: sv.h }));
+  check(sv.pos && sv.pos.acc === 25 && Math.abs(sv.pos.lat - 48.85661) < 1e-5 && Math.abs(sv.pos.lon - 2.35222) < 1e-5, 'position GPS et précision enregistrées avec le relevé', JSON.stringify(sv.pos));
+  const blob = await idbBlob(page, sv.id);
+  check(blob && blob.type === 'image/jpeg' && blob.size > 2000, 'photo JPEG rangée dans IndexedDB (pas dans localStorage)', JSON.stringify(blob));
+  check(!(await page.evaluate(() => localStorage.getItem('ballistique.v1').includes('data:image'))) && (await page.evaluate(() => localStorage.getItem('ballistique.v1').length)) < 20000, 'localStorage ne contient aucune image');
+  check(!(await page.evaluate(() => document.querySelector('#cam').open)) && (await page.evaluate(() => !document.querySelector('#camVideo') || !document.querySelector('#camVideo').srcObject)), 'le viseur est fermé et la caméra libérée après le déclenchement');
+  check(net.other.length === 0 && net.weather.length === 0, 'aucune requête réseau pendant tout le relevé');
+  check(/Gong 1/.test(await text(page, '.tpick [aria-pressed=true]')) && /Touche « Gong 1 »/.test(await text(page, '.screen')), 'la première cible à placer est déjà choisie');
+  await shot(page, '32-releve-vide');
+
+  // --- placer deux cibles : direction retrouvée, cible suivante choisie toute seule
+  await tapAt(page, 95, 4); await tapAt(page, 80, 1);
+  sv = await lastSurvey(page);
+  const aim = await page.evaluate(async (sv) => { const T = await import('./js/terrain.js'); return sv.marks.map((m) => T.aim(sv, m.u, m.v)); }, sv);
+  check(sv.marks.length === 2 && sv.marks[0].tid !== sv.marks[1].tid, 'deux cibles placées en touchant la photo (la deuxième s\'est choisie toute seule)');
+  check(Math.abs(aim[0].az - 95) < 0.4 && Math.abs(aim[0].el - 4) < 0.4 && Math.abs(aim[1].az - 80) < 0.4 && Math.abs(aim[1].el - 1) < 0.4, 'direction retrouvée à moins de 0.4° (précision d\'un toucher)', aim.map((a) => `${a.az.toFixed(2)}° / ${a.el.toFixed(2)}°`).join(' ; '));
+  const cardTxt = await text(page, '.card:has([data-act=delMark])');
+  check(/Gong 1/.test(cardTxt) && /DISTANCE\s*100/.test(cardTxt) && new RegExp(`CAP\\s*${Math.round(aim[0].az)}°`).test(cardTxt) && /SITE\s*\+[34]\.\d°/.test(cardTxt) && /DÉNIVELÉ\s*\+[67]\.\dm/.test(cardTxt), 'fiche de la cible : distance du télémètre, cap, site et dénivelé D·sin(site)', cardTxt.replace(/\s+/g, ' '));
+  check((await page.locator('.tpick button:has-text("✓")').count()) === 2, 'les deux cibles sont cochées dans la liste');
+  check((await page.locator('svg[data-kind=top] circle.pt').count()) === 2 && (await page.locator('svg[data-kind=profile] circle.pt').count()) === 2, 'vue de dessus et profil dessinés avec les deux cibles');
+  await shot(page, '33-releve-croquis');
+  check(await noOverflow(page), 'pas de débordement horizontal (relevé)');
+
+  // --- zoom : le toucher reste juste
+  const w1 = (await page.locator('.shot').boundingBox()).width;
+  await page.click('[data-act=zoom][data-v="2"]');
+  const w2 = (await page.locator('.shot').boundingBox()).width;
+  await page.click('.tpick [data-act=pickTarget]'); await tapAt(page, 95, 4);
+  sv = await lastSurvey(page);
+  const a2 = await page.evaluate(async (sv) => { const T = await import('./js/terrain.js'); return T.aim(sv, sv.marks.find((m) => m.tid === sv.marks[sv.marks.length - 1].tid).u, sv.marks[sv.marks.length - 1].v); }, sv);
+  check(Math.abs(w2 / w1 - 2) < 0.05 && Math.abs(a2.az - 95) < 0.3 && Math.abs(a2.el - 4) < 0.3, 'zoom ×2 : la photo double de largeur et la cible est replacée à ±0.3°', `${w1.toFixed(0)} → ${w2.toFixed(0)} px, ${a2.az.toFixed(2)}° / ${a2.el.toFixed(2)}°`);
+  await page.click('[data-act=zoom][data-v="1"]');
+  await page.click('[data-act=delMark] >> nth=1');
+  check((await lastSurvey(page)).marks.length === 1, '« Retirer » enlève une cible du relevé');
+  await tapAt(page, 80, 1);                                  // la cible retirée est de nouveau choisie : on la replace
+
+  // --- étalonnage : deux points, écart réel et distance → champ de vision
+  await page.click('[data-act=calibStart]');
+  check(/point A/.test(await text(page, '.screen')), 'étalonnage : la consigne demande le point A');
+  await tapAt(page, 90 - 20, 0, 70); await tapAt(page, 90 + 20, 0, 70);
+  await page.waitForSelector('dialog[open] [name=size]');
+  await page.fill('dialog [name=size]', '7.2794'); await page.fill('dialog [name=dist]', '10');
+  await page.waitForFunction(() => /Champ de vision calculé/.test(document.querySelector('dialog #calTxt').textContent));
+  const calTxt = await text(page, 'dialog #calTxt');
+  await page.click('dialog button[type=submit]');
+  sv = await lastSurvey(page); const st1 = await state(page);
+  check(Math.abs(sv.fov - 70) < 1 && st1.terrain.fov === sv.fov, 'étalonnage : un champ de vision de 70° est retrouvé (± 1°), enregistré pour le relevé et par défaut', `${calTxt} → ${sv.fov}°`);
+  await page.click('[data-act=calibStart]'); await tapAt(page, 90 - 2, 0); await tapAt(page, 90 + 2, 0);
+  await page.waitForSelector('dialog[open] [name=size]');
+  await page.fill('dialog [name=size]', '1'); await page.fill('dialog [name=dist]', '10'); await page.click('dialog button[type=submit]');
+  check(/trop proches/.test(await text(page, 'dialog .err')), 'étalonnage : deux points trop proches sur la photo → refusé avec une explication');
+  await page.fill('dialog [name=size]', '500'); await page.fill('dialog [name=dist]', '1');
+  await page.click('dialog [data-act=closeSheet]');
+  check(!(await page.evaluate(() => document.querySelector('dialog').open)) && (await state(page)).terrain.fov === sv.fov, 'étalonnage annulé : rien ne change');
+  await page.click('[data-act=calibStart]');
+  check(/Annuler/.test(await text(page, '[data-act=calibStart]')), 'pendant l\'étalonnage le bouton propose d\'annuler');
+  await page.click('[data-act=calibStart]');
+
+  // --- réglages du relevé
+  await page.click('[data-act=surveySheet]');
+  await page.fill('dialog [name=name]', 'Pas de tir nord'); await page.fill('dialog [name=heading]', '95'); await page.fill('dialog [name=fov]', '10');
+  await page.click('dialog button[type=submit]');
+  check(/champ de vision doit être entre 20° et 120°/.test(await text(page, 'dialog .err')), 'réglages : champ de vision hors plage refusé');
+  await page.fill('dialog [name=fov]', String(sv.fov)); await page.click('dialog button[type=submit]');
+  sv = await lastSurvey(page);
+  check(sv.name === 'Pas de tir nord' && sv.heading === 95 && /Pas de tir nord/.test(await text(page, 'h1')), 'réglages : nom et cap modifiés, croquis recalculé', `cap ${sv.heading}°`);
+  await page.click('[data-act=surveySheet]'); await page.fill('dialog [name=heading]', '90'); await page.click('dialog button[type=submit]');
+
+  // --- lien avec Cibles : case « utiliser l'angle du croquis »
+  sv = await lastSurvey(page);
+  await page.click('.tpick [data-act=pickTarget] >> nth=0'); await tapAt(page, 90, 12);          // Gong 1 à +12° de site
+  const site12 = await page.evaluate(async (id) => { const T = await import('./js/terrain.js'); const S = JSON.parse(localStorage.getItem('ballistique.v1')); const v = S.surveys.find((x) => x.id === id); const t = S.folders[0].spots[0].targets[0]; return T.sketchSite(S.surveys, v.spotId, t.id).site; }, sv.id);
+  await tab(page, 'cibles');
+  const before = await text(page, '.card.tgt:has-text("Gong 1")');
+  check(!/croquis/.test(before), 'Cibles : sans la case cochée, l\'angle du croquis n\'est pas utilisé (désactivé par défaut)');
+  await tab(page, 'terrain');                                  // le relevé ouvert le reste quand on change d'onglet
+  check(/Pas de tir nord/.test(await text(page, 'h1')) && !(await page.locator('input[data-act=useSketch]').first().isChecked()), 'le relevé ouvert le reste après un détour par Cibles ; la case « utiliser l\'angle » est décochée par défaut');
+  await page.locator('input[data-act=useSketch]').first().click();
+  await tab(page, 'cibles');
+  const after = await text(page, '.card.tgt:has-text("Gong 1")');
+  const expect = await page.evaluate(async (site) => {
+    const B = await import('./js/ballistics.js'), St = await import('./js/store.js'), S = JSON.parse(localStorage.getItem('ballistique.v1')), p = S.profiles[0], e = St.toEngine(p), z = B.makeZero(e);
+    const r = B.shot(e, z, { atm: { T: S.weather.T, P: S.weather.P, RH: S.weather.RH }, wind: S.wind, eps: site * Math.PI / 180 }, 100), r0 = B.shot(e, z, { atm: { T: S.weather.T, P: S.weather.P, RH: S.weather.RH }, wind: S.wind, eps: 0 }, 100);
+    return { clicks: Math.round(B.mradToClicks(r.elev, e.click)), clicks0: Math.round(B.mradToClicks(r0.elev, e.click)) };
+  }, site12);
+  const shown = +(after.match(/HAUT\s*([−\d]+)/)[1].replace('−', '-'));
+  check(/Site \+1[12]\.\d° d'après le croquis/.test(after) && shown === expect.clicks && expect.clicks !== expect.clicks0, 'Cibles : avec la case cochée, la correction utilise l\'angle du croquis (identique au moteur) et le dit', `${expect.clicks0} → ${shown} clics, site ${site12.toFixed(1)}°`);
+  check(!/croquis/.test(await text(page, '.card.tgt:has-text("Gong 2")')) && !/croquis/.test(await text(page, '.card:has-text("Zéro")')), 'Cibles : les autres cibles et le zéro gardent l\'angle du réglage Tir');
+  await shot(page, '34-cibles-croquis');
+  await page.reload(); await page.waitForSelector('nav'); await tab(page, 'cibles');
+  check(/d'après le croquis/.test(await text(page, '.card.tgt:has-text("Gong 1")')), 'la case cochée est conservée après rechargement');
+  await ctx.close();
+}
+
+{
+  // --- exports, persistance, sauvegarde, suppression
+  const { ctx, page } = await open();
+  await capture(page, [270, 90, 0]); await tapAt(page, 95, 4); await tapAt(page, 80, -2);
+  const sv0 = await lastSurvey(page);
+  await page.click('[data-act=surveyExport]');
+  check((await page.locator('dialog [data-how=download]').count()) === 3 && (await page.locator('dialog [data-how=share]').count()) === 0, 'export : trois images, « Télécharger » seulement sans feuille de partage');
+  let r = await saveDl(page, 'dialog [data-kind=top][data-how=download]', 'e2e-dessus.png');
+  let px = await pixels(page, r.buf);
+  check(/^terrain-releve-de-\d{2}-\d{2}-\d{8}-dessus\.png$/.test(r.dl.suggestedFilename()) && r.buf.readUInt32BE(16) === 1080 && px.white / px.total > 0.7 && px.dark > 1500, 'vue de dessus en PNG : 1080 px, fond blanc, tracé noir (imprimable)', `${r.dl.suggestedFilename()} ${px.w}×${px.h}, ${(100 * px.white / px.total).toFixed(0)} % blanc`);
+  r = await saveDl(page, 'dialog [data-kind=profile][data-how=download]', 'e2e-profil.png'); px = await pixels(page, r.buf);
+  check(/-profil\.png$/.test(r.dl.suggestedFilename()) && px.w === 1080 && px.white / px.total > 0.7 && px.dark > 1000, 'profil en PNG : fond blanc, tracé noir', `${px.w}×${px.h}`);
+  r = await saveDl(page, 'dialog [data-kind=photo][data-how=download]', 'e2e-photo.png'); px = await pixels(page, r.buf);
+  check(/-photo\.png$/.test(r.dl.suggestedFilename()) && px.w === sv0.w && px.h > sv0.h && px.h < sv0.h * 1.2 && px.green / px.total > 0.3 && px.dark > 1500 && px.lastWhite, 'photo annotée en PNG : taille de la photo + bandeau blanc, repères et étiquettes ajoutés', `${px.w}×${px.h} (photo ${sv0.w}×${sv0.h}), ${px.dark} px sombres`);
+  check(/téléchargé/.test(await text(page, '#exst')), 'état de l\'export affiché');
+  await page.click('dialog [data-act=closeSheet]');
+
+  // --- persistance : le relevé et sa photo survivent au rechargement
+  await page.reload(); await page.waitForSelector('nav'); await tab(page, 'terrain');
+  check(/2\/2 cible\(s\) placée\(s\)/.test(await text(page, '.screen')) && !/photo absente/.test(await text(page, '.screen')), 'après rechargement : le relevé est dans la liste, photo présente');
+  await page.click('[data-act=openSurvey]'); await page.waitForSelector('.shot img[src^="blob:"]');
+  check(await page.evaluate(() => { const i = document.querySelector('.shot img'); return i.complete && i.naturalWidth > 100; }), 'après rechargement : la photo se réaffiche depuis IndexedDB');
+  await page.click('[data-act=closeSurvey]');
+
+  // --- sauvegarde : relevés oui, position et photo non
+  await tab(page, 'plus'); await page.click('[data-act=backup]');
+  const bk = await saveDl(page, 'dialog [data-act=doBackup][data-how=download]', 'e2e-terrain-backup.json');
+  const raw = bk.buf.toString('utf8'), j = JSON.parse(raw);
+  check(j.data.surveys.length === 1 && j.data.surveys[0].marks.length === 2 && !('pos' in j.data.surveys[0]) && !/48\.85|2\.352/.test(raw) && !/data:image|blob:/.test(raw) && raw.length < 20000, 'sauvegarde : relevés et cibles placées incluses ; ni position GPS ni photo', `${raw.length} octets`);
+  await page.click('dialog [data-act=closeSheet]');
+  const dup = join(SHOTS || '/tmp', 'e2e-terrain-backup.json');
+
+  // restauration sur le même appareil : les photos restent liées (même identifiant)
+  await tab(page, 'plus'); await page.click('[data-act=backup]'); await page.setInputFiles('dialog [name=file]', dup);
+  await page.waitForFunction(() => /1 relevé\(s\) du Terrain/.test(document.querySelector('dialog #rst').textContent));
+  await page.click('dialog button[type=submit]');
+  await page.waitForTimeout(300);
+  check((await idbKeys(page)).length === 1, 'restauration sur le même appareil : la photo du relevé est conservée');
+  await tab(page, 'terrain');
+  check(!/photo absente/.test(await text(page, '.screen')), 'restauration sur le même appareil : le relevé retrouve sa photo');
+
+  // restauration d'une sauvegarde sans ce relevé : sa photo orpheline est effacée
+  const j2 = JSON.parse(raw); j2.data.surveys = []; const p2 = join(SHOTS || '/tmp', 'e2e-terrain-backup-sans.json'); writeFileSync(p2, JSON.stringify(j2));
+  await tab(page, 'plus'); await page.click('[data-act=backup]'); await page.setInputFiles('dialog [name=file]', p2); await page.waitForFunction(() => /0 relevé/.test(document.querySelector('dialog #rst').textContent));
+  await page.click('dialog button[type=submit]'); await page.waitForFunction(() => true);
+  await page.waitForTimeout(300);
+  check((await idbKeys(page)).length === 0 && (await state(page)).surveys.length === 0, 'restauration d\'une sauvegarde sans relevé : relevés et photos orphelines effacés');
+  await ctx.close();
+
+  // autre téléphone : relevé sans photo, croquis consultable, export photo refusé proprement
+  const c2 = await open();
+  await tab(c2.page, 'plus'); await c2.page.click('[data-act=backup]'); await c2.page.setInputFiles('dialog [name=file]', dup);
+  await c2.page.waitForFunction(() => /1 relevé\(s\)/.test(document.querySelector('dialog #rst').textContent)); await c2.page.click('dialog button[type=submit]');
+  await tab(c2.page, 'terrain');
+  check(/photo absente/.test(await text(c2.page, '.screen')), 'autre appareil : le relevé est listé, « photo absente »');
+  await c2.page.click('[data-act=openSurvey]');
+  check(/Photo absente/.test(await text(c2.page, '.shot')) && (await c2.page.locator('svg[data-kind=top] circle.pt').count()) === 2 && (await c2.page.locator('[data-act=shotTap]').count()) === 0, 'sans photo : vue de dessus et profil complets, mais plus de placement possible');
+  await c2.page.click('[data-act=surveyExport]');
+  await c2.page.click('dialog [data-kind=photo][data-how=download]');
+  await c2.page.waitForFunction(() => /Export impossible/.test(document.querySelector('#exst').textContent));
+  check(/photo absente/.test(await text(c2.page, '#exst')), 'export de la photo annotée sans photo : message clair');
+  const top2 = await saveDl(c2.page, 'dialog [data-kind=top][data-how=download]', 'e2e-dessus2.png');
+  check(top2.buf.subarray(1, 4).toString() === 'PNG', 'la vue de dessus s\'exporte sans la photo');
+  await c2.ctx.close();
+}
+{
+  // --- partage (Android), suppression en deux appuis, garde-fous
+  const { ctx, page } = await open({ share: true });
+  await capture(page); await tapAt(page, 92, 1);
+  await page.click('[data-act=surveyExport]');
+  check((await page.locator('dialog [data-how=share]').count()) === 3, 'avec feuille de partage : « Partager » proposé pour les trois images');
+  for (const k of ['top', 'profile', 'photo']) await page.click(`dialog [data-kind=${k}][data-how=share]`);
+  await page.waitForFunction(() => window.__shared.length === 3);
+  const shared = await page.evaluate(() => window.__shared);
+  check(shared.every((f) => f.type === 'image/png' && f.size > 4000), 'les trois PNG sont transmis à la feuille de partage', shared.map((f) => `${f.name.slice(-12)} ${f.size}`).join(' ; '));
+  await page.click('dialog [data-act=closeSheet]');
+
+  // une cible supprimée disparaît du croquis
+  await tab(page, 'cibles'); await page.click('[data-act=editTarget] >> nth=0'); await page.click('dialog [data-act=delTarget]');
+  check((await lastSurvey(page)).marks.length === 0, 'supprimer une cible retire sa position de tous les relevés');
+  // un emplacement qui contient des relevés ne se supprime pas en silence
+  await page.click('[data-act=pick][data-kind=spot]'); await page.fill('dialog [name=name]', 'Emplacement 2'); await page.click('dialog [data-act=pickNew]');
+  await page.click('[data-act=pick][data-kind=spot]'); await page.click('dialog [data-act=pickSet] >> nth=0'); 
+  await page.click('[data-act=pick][data-kind=spot]'); await page.click('dialog [data-act=pickDel]');
+  check(/contient des relevés du Terrain/.test(await text(page, 'dialog .err')) && (await state(page)).folders[0].spots.length === 2, 'un emplacement qui contient des relevés refuse d\'être supprimé');
+  await page.click('dialog [data-act=closeSheet]');
+  await tab(page, 'terrain');
+  check(/Relevé de/.test(await text(page, '.screen')), 'les relevés sont rattachés à leur emplacement');
+
+  // suppression d'un relevé : deux appuis, la photo est effacée
+  await page.click('[data-act=openSurvey]'); const id = (await lastSurvey(page)).id;
+  await page.click('[data-act=surveySheet]'); await page.click('dialog [data-act=delSurvey]');
+  check((await state(page)).surveys.length === 1 && /encore/.test(await text(page, 'dialog [data-act=delSurvey]')), 'suppression : le premier appui ne supprime rien et demande confirmation');
+  await page.click('dialog [data-act=delSurvey]');
+  await page.waitForTimeout(200);
+  check((await state(page)).surveys.length === 0 && !(await idbKeys(page)).includes(id) && /Aucun relevé/.test(await text(page, '.screen')), 'suppression confirmée : relevé et photo effacés');
+  await ctx.close();
+}
+{
+  // --- repli sans caméra ni capteurs : photo du téléphone + cap saisi à la main
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+  await ctx.addInitScript(() => { navigator.mediaDevices.getUserMedia = () => Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })); });
+  const page = await ctx.newPage(); page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
+  await page.goto(BASE); await page.waitForSelector('nav'); await tab(page, 'terrain'); await page.click('[data-act=newSurvey]');
+  await page.waitForSelector('#cam .cam-m:not(:empty)');
+  check(/Caméra refusée/.test(await text(page, '.cam-m')) && (await page.locator('#camShoot').isDisabled()), 'caméra refusée : message clair, déclenchement désactivé, repli proposé');
+  await shot(page, '35-camera-refusee');
+  await page.waitForFunction(() => /indisponibles/.test(document.querySelector('#camInfo').textContent), null, { timeout: 4000 });
+  const b64 = await page.evaluate(() => { const c = document.createElement('canvas'); c.width = 800; c.height = 600; const g = c.getContext('2d'); g.fillStyle = '#c33'; g.fillRect(0, 0, 800, 600); return c.toDataURL('image/png').split(',')[1]; });
+  await page.setInputFiles('#cam input[capture]', { name: 'photo.png', mimeType: 'image/png', buffer: Buffer.from(b64, 'base64') });
+  await page.waitForSelector('dialog[open] [name=heading]');
+  await page.fill('dialog [name=heading]', '400'); await page.click('dialog button[type=submit]');
+  check(/cap doit être entre/.test(await text(page, 'dialog .err')), 'cap saisi hors plage refusé');
+  await page.fill('dialog [name=heading]', '45'); await page.fill('dialog [name=pitch]', '3'); await page.click('dialog button[type=submit]');
+  await page.waitForSelector('.shot img[src]');
+  const sv = await lastSurvey(page);
+  check(sv.src === 'manual' && sv.heading === 45 && sv.pitch === 3 && sv.roll === 0 && sv.pos === null && sv.w === 800 && /Cap saisi à la main/.test(await text(page, '.screen')), 'repli : relevé créé avec le cap saisi, sans position, avec un avertissement', JSON.stringify({ s: sv.src, h: sv.heading, p: sv.pitch }));
+  await tapAt(page, 50, 3);
+  check(/CAP\s*50°/.test(await text(page, '.card:has([data-act=delMark])')) && /SITE\s*\+3\.\d°/.test(await text(page, '.card:has([data-act=delMark])')), 'repli : les directions se calculent à partir du cap saisi');
+  await ctx.close();
+}
+{
+  // --- hors-ligne (service worker)
+  const { ctx, page } = await open({ sw: true });
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await capture(page); await tapAt(page, 92, 2);
+  await ctx.unroute('https://api.open-meteo.com/**'); await ctx.setOffline(true);
+  await page.reload(); await page.waitForSelector('nav'); await tab(page, 'terrain');
+  await page.click('[data-act=openSurvey]'); await page.waitForSelector('.shot img[src^="blob:"]');
+  check((await page.locator('svg[data-kind=top] circle.pt').count()) === 1 && await page.evaluate(() => document.querySelector('.shot img').naturalWidth > 100), 'hors-ligne : relevé, photo et croquis disponibles');
+  await page.click('[data-act=surveyExport]'); const o = await saveDl(page, 'dialog [data-kind=top][data-how=download]', 'e2e-offline.png');
+  check(o.buf.subarray(1, 4).toString() === 'PNG', 'hors-ligne : l\'export fonctionne');
+  await ctx.close();
+}
+{
+  // --- petit écran (320 px) : barre de 6 onglets lisible, écrans du Terrain sans débordement
+  const ctx = await browser.newContext({ viewport: { width: 320, height: 640 }, permissions: ['camera', 'geolocation'], geolocation: { latitude: 48.85, longitude: 2.35, accuracy: 30 }, serviceWorkers: 'block' });
+  const page = await ctx.newPage(); page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
+  await page.goto(BASE); await page.waitForSelector('nav');
+  const clipped = await page.evaluate(() => [...document.querySelectorAll('nav button')].filter((b) => b.scrollWidth > b.clientWidth + 0.5).map((b) => b.textContent));
+  const widths = await page.evaluate(() => [...document.querySelectorAll('nav button')].map((b) => Math.round(b.getBoundingClientRect().width)));
+  check(clipped.length === 0 && (await noOverflow(page)), 'barre de 6 onglets à 320 px : aucun libellé coupé', `${widths.join(' / ')} px`);
+  await tab(page, 'terrain'); check(await noOverflow(page), 'Terrain (liste vide) : pas de débordement à 320 px'); await shot(page, '36-terrain-320');
+  await capture(page); await tapAt(page, 95, 3); await tapAt(page, 85, -1);
+  check(await noOverflow(page), 'relevé avec deux cibles : pas de débordement à 320 px'); await shot(page, '37-releve-320');
+  await page.click('[data-act=calibStart]'); await tapAt(page, 60, 0); await tapAt(page, 120, 0); await page.waitForSelector('dialog [name=size]');
+  check(await noOverflow(page), 'feuille d\'étalonnage : pas de débordement à 320 px');
+  await page.click('dialog [data-act=closeSheet]');
+  await page.click('[data-act=surveyExport]'); check(await noOverflow(page), 'feuille d\'export : pas de débordement à 320 px');
+  await ctx.close();
+}
+{
+  // --- thèmes : les dessins reprennent les couleurs du thème (variables CSS), rien ne déborde
+  for (const [name, fn] of [['rouge', () => { s.theme = 'red'; }], ['e-ink', () => { s.theme = 'eink'; }], ['sable', () => { s.theme = 'sable'; }]]) {
+    const { ctx, page } = await open(); await patchState(page, fn);
+    await capture(page); await tapAt(page, 94, 3); await tapAt(page, 84, -1);
+    const col = await page.evaluate(() => { const c = document.querySelector('svg[data-kind=top] circle.pt'); return getComputedStyle(c).fill; });
+    check(await noOverflow(page) && /^rgb/.test(col), `thème ${name} : relevé affiché sans débordement, repères aux couleurs du thème`, col);
+    await shot(page, `38-releve-${name}`);
+    await ctx.close();
+  }
 }
 
 console.log(`\n${problems.length ? 'Erreurs de page :\n  ' + problems.join('\n  ') + '\n' : ''}`);
