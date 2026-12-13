@@ -1,9 +1,11 @@
-// Interface : 5 onglets (Tir, Cibles, Tableau, Météo, Plus) + feuilles de saisie.
+// Interface : 6 onglets (Tir, Cibles, Terrain, Tableau, Météo, Plus) + feuilles de saisie.
 import * as B from './ballistics.js';
 import * as W from './weather.js';
 import * as RET from './reticle.js';
 import * as X from './export.js';
-import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, curveOf, parseCurve, curveInfo, MAX_BANDS, MIN_CURVE, MAX_CURVE, THEME_META } from './store.js';
+import * as T from './terrain.js';
+import * as Photos from './photos.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, curveOf, parseCurve, curveInfo, MAX_BANDS, MIN_CURVE, MAX_CURVE, FOV_MIN, FOV_MAX, THEME_META } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
@@ -63,11 +65,12 @@ const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 
 const ICON = {
   tir: 'M12 3v4M12 17v4M3 12h4M17 12h4M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0',
   cibles: 'M5 7h14M5 12h14M5 17h9',
+  terrain: 'M3 19l5.5-9 3.5 5 2.5-3.5L21 19H3z',
   tableau: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',
   meteo: 'M7 18h10a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.2 9.6 4.2 4.2 0 0 0 7 18z',
   plus: 'M5 12h.01M12 12h.01M19 12h.01'
 };
-const TABS = [['tir', 'Tir'], ['cibles', 'Cibles'], ['tableau', 'Tableau'], ['meteo', 'Météo'], ['plus', 'Plus']];
+const TABS = [['tir', 'Tir'], ['cibles', 'Cibles'], ['terrain', 'Terrain'], ['tableau', 'Tableau'], ['meteo', 'Météo'], ['plus', 'Plus']];
 const svg = (d, s = 22, sw = 2) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 const chev = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
 const compass = (speed, dir, size = 64) => `<svg width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="29" stroke="var(--bd3)" stroke-width="2"/><path d="M32 3v7" stroke="var(--mu)" stroke-width="2.4" stroke-linecap="round"/><g transform="rotate(${dir} 32 32)" opacity="${speed ? 1 : 0.4}"><path d="M32 16v24M25 33l7 8 7-8" stroke="var(--sd)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g></svg>`;
@@ -157,8 +160,12 @@ function reticleLink(K, s) {
 function viewCibles() {
   const K = kit(), u = S.unit, f = folder(), sp = spot();
   const rows = [{ name: 'Zéro', note: 'Point de réglage', dist: K.p.zeroDist, zero: true },
-    ...sp.targets.slice().sort((a, b) => a.dist - b.dist)];
-  rows.forEach((r) => { r.s = K.shot(r.dist); if (r.s.ok) { r.e = conv(r.s.elev, r.s.elevCm, K.click); r.d = conv(r.s.wind, r.s.windCm, K.click); } });
+    ...sp.targets.slice().sort((a, b) => a.dist - b.dist).map((t) => ({ ...t }))];
+  rows.forEach((r) => {
+    // case « utiliser l'angle du croquis » (écran Terrain) : l'angle de site de cette cible remplace celui du réglage Tir
+    r.sketch = !r.zero && r.useSketch ? T.sketchSite(S.surveys, sp.id, r.id) : null;
+    r.s = K.shot(r.dist, r.sketch ? { ...K.cond, eps: r.sketch.site * Math.PI / 180 } : K.cond);
+    if (r.s.ok) { r.e = conv(r.s.elev, r.s.elevCm, K.click); r.d = conv(r.s.wind, r.s.windCm, K.click); } });
   const sg = (x) => (x < 0 ? '−' : '+');
   const fmtV = (c) => fmtU(c[u], u, 'big');
   const deltaTxt = (i) => {
@@ -171,7 +178,8 @@ function viewCibles() {
     const body = `<div class="row" style="justify-content:space-between;gap:8px"><span style="font-size:17px;font-weight:600">${esc(r.name)}</span><span class="sub">${r.zero ? r.note : deltaTxt(i)}</span></div>
       <div class="g"><div><span>DISTANCE</span><b class="mono">${r.dist}<small>m</small></b></div>
       <div><span class="up">HAUT</span><b class="mono up">${r.s.ok ? fmtV(r.e) : '—'}</b></div>
-      <div><span class="sd">DÉRIVE</span><b class="mono sd">${r.s.ok ? fmtV(r.d) : '—'}</b></div></div>`;
+      <div><span class="sd">DÉRIVE</span><b class="mono sd">${r.s.ok ? fmtV(r.d) : '—'}</b></div></div>
+      ${r.sketch ? `<span class="sub mono" style="font-size:12px">Site ${T.signed(r.sketch.site)}° d'après le croquis (réglage Tir : ${fx(S.site, 1)}°)</span>` : ''}`;
     return r.zero ? `<div class="card tgt">${body}</div>` : `<button class="card tgt" data-act="editTarget" data-id="${r.id}" aria-label="Modifier ${esc(r.name)}">${body}</button>`;
   }).join('');
   return `<div class="head"><h1>Cibles</h1>${unitSeg()}</div>
@@ -303,10 +311,10 @@ function viewPlus() {
   <button class="card link" data-act="backup"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Sauvegarde et restauration</b><span class="sub">Profils, cibles et réglages dans un fichier JSON</span></span>${chev}</button>
   <div class="grp">À PROPOS</div>
   <div class="card sub" style="line-height:1.5">
-    <b style="color:var(--tx)">Balistique v1.3 · étape 3 (sans Bluetooth)</b><br>
+    <b style="color:var(--tx)">Balistique v1.4 · étape 4 (sans Bluetooth)</b><br>
     Moteur : traînée G1/G7 (BC unique ou par vitesse) ou courbe Mach / Cd personnalisée, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre, Coriolis et dérive gyroscopique (désactivés par défaut). Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
-    Météo par position, export (PNG, CSV, sauvegarde) et réticule générique.<br>
-    Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies.<br>
+    Météo par position, export (PNG, CSV, sauvegarde) et réticule générique. Terrain : croquis du champ de tir depuis une photo (caméra, cap et inclinaison de l'appareil), vue de dessus, profil et photo annotée.<br>
+    Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies : photos et positions du Terrain restent sur l'appareil.<br>
     Pas encore inclus : Bluetooth (Kestrel). Vérifie toujours les corrections au tir réel.
   </div>
 </div>`;
@@ -314,10 +322,13 @@ function viewPlus() {
 
 // ------------------------------------------------------------------ rendu
 function render() {
-  const keep = $app.querySelector('.screen')?.scrollTop || 0;
-  const view = { tir: viewTir, cibles: viewCibles, tableau: viewTableau, meteo: viewMeteo, plus: viewPlus }[tab];
+  const keep = $app.querySelector('.screen')?.scrollTop || 0, ph = $app.querySelector('.shotwrap'), keepPh = ph ? [ph.scrollLeft, ph.scrollTop] : null;
+  const view = { tir: viewTir, cibles: viewCibles, terrain: viewTerrain, tableau: viewTableau, meteo: viewMeteo, plus: viewPlus }[tab];
   $app.innerHTML = `<main class="screen" data-tab="${tab}">${view()}</main>${nav()}`;
   $app.querySelector('.screen').scrollTop = keep;
+  const ph2 = $app.querySelector('.shotwrap');
+  if (ph2 && keepPh) { ph2.scrollLeft = keepPh[0]; ph2.scrollTop = keepPh[1]; }          // la photo zoomée reste là où on l'a laissée
+  if (tab === 'terrain' && ter.open) hydrate();
   document.documentElement.dataset.theme = S.theme;
   document.querySelector('meta[name=theme-color]').content = THEME_META[S.theme] || THEME_META.dark;
 }
@@ -592,12 +603,14 @@ async function doExport(d) {
 function replaceState(next) {
   for (const k of Object.keys(S)) delete S[k];
   Object.assign(S, next); zc = { key: '', val: null }; wake();
+  ter.open = null; ter.calib = null; [...photoUrls.keys()].forEach((k) => { URL.revokeObjectURL(photoUrls.get(k)); photoUrls.delete(k); });
+  syncPhotos();                                                    // les photos des relevés qui ne sont plus là sont effacées
 }
 function backupSheet() {
   let incoming = null;
   sheet({
     title: 'Sauvegarde',
-    body: `<p class="sub" style="margin:0;line-height:1.4">Tes profils, cibles et réglages ne sont que dans ce navigateur : sauvegarde-les avant de changer de téléphone ou d'effacer les données de Chrome. La position GPS n'est pas incluse.</p>
+    body: `<p class="sub" style="margin:0;line-height:1.4">Tes profils, cibles, relevés du Terrain et réglages ne sont que dans ce navigateur : sauvegarde-les avant de changer de téléphone ou d'effacer les données de Chrome. Ni la position GPS, ni les photos des relevés ne sont incluses (le croquis, lui, l'est : une photo absente se remplace en refaisant le relevé).</p>
       <div class="row" style="gap:8px">${shareBtns('doBackup', '')}</div>
       <p class="sub" id="bkst" role="status" style="margin:0"></p>
       <div class="grp">RESTAURER</div>
@@ -614,7 +627,7 @@ function backupSheet() {
           let raw; try { raw = JSON.parse(await f.text()); } catch { throw new Error('Fichier illisible (JSON invalide).'); }
           incoming = sanitize(raw);
           const n = incoming.folders.reduce((a, x) => a + x.spots.reduce((b, y) => b + y.targets.length, 0), 0);
-          tell('#rst', `Sauvegarde valide : ${incoming.profiles.length} profil(s), ${incoming.folders.length} dossier(s), ${n} cible(s). « Remplacer mes données » efface les données actuelles.`);
+          tell('#rst', `Sauvegarde valide : ${incoming.profiles.length} profil(s), ${incoming.folders.length} dossier(s), ${n} cible(s), ${incoming.surveys.length} relevé(s) du Terrain. « Remplacer mes données » efface les données actuelles.`);
         } catch (e) { err.textContent = e.message; }
       });
     }
@@ -760,9 +773,312 @@ function profileSheet(id) {
   });
 }
 
+// ------------------------------------------------------------------ onglet Terrain (étape 4)
+// Croquis du champ de tir : photo + cap / inclinaison / roulis de l'appareil → on touche chaque cible sur la photo (js/terrain.js).
+const ter = { open: null, pick: null, zoom: 1, calib: null, note: '' };         // état de l'écran, non sauvegardé
+const photoIds = new Set(), photoUrls = new Map();                                // photos présentes dans IndexedDB / adresse temporaire de la photo ouverte
+const dateOf = (t) => new Date(t).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
+const surveyOf = (id) => S.surveys.find((x) => x.id === id);
+const targetsOf = (sv) => ((S.folders.find((f) => f.id === sv.folderId)?.spots || []).find((s) => s.id === sv.spotId) || { targets: [] }).targets;
+const byDist = (list) => list.slice().sort((a, b) => a.dist - b.dist);
+const nextToPlace = (sv, after) => {                                              // prochaine cible sans position, après « after » dans l'ordre des distances
+  const list = byDist(targetsOf(sv)), i = list.findIndex((t) => t.id === after), todo = (t) => !sv.marks.some((m) => m.tid === t.id);
+  return ([...list.slice(i + 1), ...list.slice(0, Math.max(i, 0))].find(todo) || {}).id || null;
+};
+const r1 = (x) => Math.round(x * 10) / 10, r2 = (x) => Math.round(x * 100) / 100;
+
+function viewTerrain() {
+  const open = ter.open && surveyOf(ter.open);
+  if (open) return viewSurvey(open);
+  ter.open = null;
+  const f = folder(), sp = spot(), list = S.surveys.filter((x) => x.spotId === sp.id).sort((a, b) => b.at - a.at);
+  const rows = list.map((v) => `<button class="card link" data-act="openSurvey" data-id="${v.id}"><span class="grow" style="display:flex;flex-direction:column;gap:3px">
+      <b style="font-size:16px">${esc(v.name)}</b>
+      <span class="sub">${dateOf(v.at)} · ${T.points(v, sp.targets).length}/${sp.targets.length} cible(s) placée(s) · cap ${Math.round(v.heading)}°${photoIds.has(v.id) ? '' : ' · photo absente'}</span></span>${chev}</button>`).join('');
+  return `<div class="head" style="flex-direction:column;align-items:flex-start;gap:4px"><h1>Terrain</h1><span class="sub">Croquis du champ de tir depuis une photo · ${esc(f.name)} › ${esc(sp.name)}</span></div>
+<div class="stack">
+  <button class="btn pri" data-act="newSurvey" style="min-height:52px;font-size:16px;border-radius:14px">+ Nouveau relevé</button>
+  ${rows || `<div class="card sub" style="line-height:1.5">Aucun relevé pour cet emplacement.<br>Photographie les cibles depuis le poste de tir : l'application note le cap, l'inclinaison et la position de l'appareil. Tu touches ensuite chaque cible sur la photo ; sa distance vient de la liste Cibles (télémètre). Tu obtiens une vue de dessus, un profil en hauteur et une photo annotée.</div>`}
+  <div class="grp">APPAREIL PHOTO</div>
+  <button class="card link" data-act="fovSheet"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Champ de vision</b><span class="sub">${fx(S.terrain.fov, 1)}° sur le grand côté de la photo · à étalonner une fois (bouton dans un relevé)</span></span>${chev}</button>
+  <p class="sub" style="margin:0 2px;line-height:1.4">Les photos et la position du poste de tir restent sur cet appareil : rien n'est envoyé, et ni l'une ni l'autre ne figurent dans la sauvegarde.</p>
+</div>`;
+}
+
+// Repères posés sur la photo (et points d'étalonnage), dans le repère de la photo : les tailles suivent le grand côté.
+function overlayOf(sv, pts) {
+  const L = Math.max(sv.w, sv.h), r = L * 0.017, fs = L * 0.034, sw = L * 0.0038, font = 'font-family="IBM Plex Sans, sans-serif" font-weight="600"';
+  const ring = (x, y, c) => `<circle cx="${r2(x)}" cy="${r2(y)}" r="${r2(r)}" fill="none" stroke="#000" stroke-width="${r2(sw * 2.4)}"/><circle cx="${r2(x)}" cy="${r2(y)}" r="${r2(r)}" fill="none" stroke="${c}" stroke-width="${r2(sw)}"/><circle cx="${r2(x)}" cy="${r2(y)}" r="${r2(r * 0.16)}" fill="${c}"/>`;
+  const txt = (x, y, s) => { const left = x > sv.w * 0.65; return `<text x="${r2(left ? x - r * 1.7 : x + r * 1.7)}" y="${r2(y + fs * 0.3)}" font-size="${r2(fs)}" fill="#fff" stroke="#000" stroke-width="${r2(fs * 0.2)}" paint-order="stroke" text-anchor="${left ? 'end' : 'start'}" ${font}>${esc(s)}</text>`; };
+  const out = pts.map((p) => `<g class="mk" data-id="${esc(p.id)}">${ring(p.u * sv.w, p.v * sv.h, p.id === ter.pick ? 'var(--up)' : '#fff')}${txt(p.u * sv.w, p.v * sv.h, p.name)}</g>`);
+  (ter.calib ? ter.calib.pts : []).forEach((q, i) => out.push(`<g class="mk">${ring(q.u * sv.w, q.v * sv.h, 'var(--sd)')}${txt(q.u * sv.w, q.v * sv.h, i ? 'B' : 'A')}</g>`));
+  return `<svg viewBox="0 0 ${sv.w} ${sv.h}" preserveAspectRatio="none" aria-hidden="true">${out.join('')}</svg>`;
+}
+
+function viewSurvey(sv) {
+  const targets = byDist(targetsOf(sv)), pts = T.points(sv, targets), placed = new Set(pts.map((p) => p.id));
+  const has = photoIds.has(sv.id), url = photoUrls.get(sv.id), pk = targets.find((t) => t.id === ter.pick);
+  const hint = ter.calib ? `Étalonnage : touche le point ${ter.calib.pts.length ? 'B' : 'A'} sur la photo.`
+    : !has ? 'Photo absente de cet appareil (sauvegarde restaurée ?) : le croquis reste consultable, mais on ne peut plus placer de cible.'
+    : !targets.length ? 'Aucune cible dans cet emplacement : ajoute-en une (nom et distance au télémètre).'
+    : pk ? `Touche « ${pk.name} » (${pk.dist} m) sur la photo, au centre de la cible (le point visé).` : 'Choisis une cible ci-dessous, puis touche-la sur la photo.';
+  const photo = `<div class="shotwrap" style="--ar:${r2(sv.w / sv.h)};--z:${ter.zoom}"><div class="shot${has ? '' : ' nophoto'}"${has ? ' data-act="shotTap" role="button" aria-label="Photo du relevé : touche une cible pour la placer"' : ''}>
+    ${has ? `<img alt="" draggable="false" data-sid="${sv.id}"${url ? ` src="${url}"` : ''}>` : '<span>Photo absente</span>'}${overlayOf(sv, pts)}</div></div>`;
+  const tick = (act, id, on, txt) => `<button class="mono" data-act="${act}" data-id="${id}" aria-pressed="${on}">${txt}</button>`;
+  const cards = pts.map((p) => {
+    const t = targets.find((x) => x.id === p.id);
+    return `<div class="card" style="display:flex;flex-direction:column;gap:10px"><div class="row" style="justify-content:space-between"><b style="font-size:16px">${esc(p.name)}</b><button class="btn sm" data-act="delMark" data-id="${p.id}">Retirer</button></div>
+      <div class="g4"><div><span>DISTANCE</span><b class="mono">${fx(p.dist, p.dist % 1 ? 1 : 0)}<small>m</small></b></div><div><span>CAP</span><b class="mono">${Math.round(p.az) % 360}<small>° ${W.compassName(p.az)}</small></b></div>
+      <div><span>SITE</span><b class="mono">${T.signed(p.el)}<small>°</small></b></div><div><span>DÉNIVELÉ</span><b class="mono">${T.signed(p.h)}<small>m</small></b></div></div>
+      <label class="chk"><span>Utiliser cet angle de site dans l'écran Cibles</span><input type="checkbox" data-act="useSketch" data-id="${p.id}"${t && t.useSketch ? ' checked' : ''}></label></div>`;
+  }).join('');
+  const pos = sv.pos ? `${fx(sv.pos.lat, 5)}, ${fx(sv.pos.lon, 5)}${sv.pos.acc ? ` (± ${Math.round(sv.pos.acc)} m)` : ''}` : 'non enregistrée';
+  return `<div class="head"><button class="btn sm" data-act="closeSurvey" aria-label="Retour à la liste des relevés">‹ Terrain</button><button class="btn sm" data-act="surveyExport"${pts.length ? '' : ' disabled'}>Exporter</button></div>
+<div class="stack">
+  <div style="display:flex;flex-direction:column;gap:4px"><h1 style="font-size:20px;overflow-wrap:anywhere">${esc(sv.name)}</h1>
+    <span class="sub mono" style="font-size:12px;line-height:1.5">${dateOf(sv.at)} · cap ${T.bearing(sv.heading)} · inclinaison ${T.signed(sv.pitch)}° · roulis ${T.signed(sv.roll)}° · champ ${fx(sv.fov, 1)}°${sv.src === 'manual' ? ' · cap saisi à la main' : ''}<br>Poste de tir : ${pos}</span></div>
+  ${ter.note ? `<div class="warnbox" style="margin:0" role="status">${esc(ter.note)}</div>` : ''}
+  <p class="sub" style="margin:0;line-height:1.4" role="status">${esc(hint)}</p>
+  <div class="tpick" role="group" aria-label="Cible à placer">${targets.map((t) => tick('pickTarget', t.id, t.id === ter.pick, `${placed.has(t.id) ? '✓ ' : ''}${esc(t.name)} · ${t.dist} m`)).join('')}<button data-act="addTarget">+ Cible</button></div>
+  ${photo}
+  <div class="row" style="justify-content:space-between"><span class="sub">Zoom de la photo</span><div class="seg" role="group" aria-label="Zoom de la photo">${[1, 2, 4].map((z) => `<button data-act="zoom" data-v="${z}" aria-pressed="${ter.zoom === z}">×${z}</button>`).join('')}</div></div>
+  ${cards}
+  ${pts.length ? `<div class="grp">VUE DE DESSUS</div><div class="tsk">${T.topView(sv, pts)}</div><div class="grp">PROFIL</div><div class="tsk">${T.profile(pts)}</div>` : ''}
+  <div class="row" style="gap:8px"><button class="btn grow" data-act="surveySheet">Réglages du relevé</button><button class="btn grow" data-act="calibStart"${has ? '' : ' disabled'}>${ter.calib ? 'Annuler l\'étalonnage' : 'Étalonner le champ de vision'}</button></div>
+  <p class="sub" style="margin:0 2px;line-height:1.4">Précision : les angles entre cibles d'une même photo sont bons (quelques %, selon l'étalonnage du champ de vision) ; le cap absolu l'est moins (± 5 à 10° : acier, arme, véhicule perturbent la boussole) ; l'angle de site est à ± 1°. Pour un croquis, pas pour remplacer la mesure d'angle de site faite pour tirer. Si plusieurs relevés placent la même cible, le plus récent sert pour la case « Utiliser cet angle ».</p>
+</div>`;
+}
+
+// Adresse temporaire de la photo ouverte : lue dans IndexedDB, puis le rendu suivant l'affiche.
+async function hydrate() {
+  const id = ter.open;
+  if (!id || photoUrls.has(id) || !photoIds.has(id)) return;
+  try {
+    const b = await Photos.get(id);
+    if (!b) { photoIds.delete(id); render(); return; }
+    photoUrls.set(id, URL.createObjectURL(b));
+  } catch { return; }
+  if (ter.open === id) render();
+}
+async function syncPhotos() {                                                      // oublie les photos sans relevé (effacé, sauvegarde restaurée…)
+  try {
+    const have = await Photos.keys(), keep = new Set(S.surveys.map((x) => x.id));
+    have.filter((k) => keep.has(k)).forEach((k) => photoIds.add(k));
+    [...photoIds].filter((k) => !keep.has(k)).forEach((k) => photoIds.delete(k));
+    await Promise.all(have.filter((k) => !keep.has(k)).map((k) => Photos.del(k)));
+  } catch { /* photos indisponibles : les relevés restent consultables sans photo */ }
+  render();
+}
+function dropPhoto(id) {
+  photoIds.delete(id);
+  if (photoUrls.has(id)) { URL.revokeObjectURL(photoUrls.get(id)); photoUrls.delete(id); }
+  Photos.del(id).catch(() => {});
+}
+
+// ---- nouveau relevé : viseur plein écran (caméra arrière, cap / inclinaison / roulis, position)
+const $cam = document.getElementById('cam');
+const screenAngle = () => {
+  const a = screen.orientation && typeof screen.orientation.angle === 'number' ? screen.orientation.angle : (typeof window.orientation === 'number' ? window.orientation : 0);
+  return ((Math.round(a / 90) * 90) % 360 + 360) % 360;
+};
+async function captureSheet() {
+  if ($cam.open || captureSheet.busy) return;                                       // un double appui ne rouvre pas le viseur
+  captureSheet.busy = true;
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try { await DeviceOrientationEvent.requestPermission(); } catch { /* refusé : le cap sera à saisir */ }
+  }
+  captureSheet.busy = false;
+  const st = { stream: null, samples: [], pos: null, gpsErr: '', watch: null, busy: false };
+  $cam.innerHTML = `<div class="cam-h"><b>Nouveau relevé</b><button type="button" class="sq" id="camClose" aria-label="Fermer" style="background:#1B2630;color:#fff">${svg('M6 6l12 12M18 6L6 18')}</button></div>
+    <div class="cam-v"><video id="camVideo" autoplay playsinline muted></video>
+      <svg class="cam-x" viewBox="-50 -50 100 100" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30" stroke="#000" stroke-width="3.6"/><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30"/><circle r="1.6" fill="#fff"/></svg>
+      <p class="cam-m" role="alert"></p></div>
+    <div class="cam-f"><p class="mono" id="camInfo" role="status">Capteurs d'orientation : en attente…</p><p id="camGps" role="status"></p>
+      <p>Cadre toutes les cibles, tiens l'appareil droit et immobile, puis déclenche. La position reste sur l'appareil.</p>
+      <div class="row" style="gap:8px"><label class="btn grow">Photo du téléphone<input type="file" accept="image/*" capture="environment"></label><label class="btn grow">Galerie<input type="file" accept="image/*"></label></div>
+      <button type="button" class="btn pri" id="camShoot" disabled style="min-height:56px;font-size:17px">Déclencher</button></div>`;
+  const q = (s) => $cam.querySelector(s), video = q('video'), msg = q('.cam-m'), info = q('#camInfo'), gpsEl = q('#camGps'), shoot = q('#camShoot');
+  const close = () => { if ($cam.open) $cam.close(); };
+  const draw = () => {
+    const m = T.smooth(st.samples);
+    info.textContent = m ? `Cap ${Math.round(m.heading) % 360}° ${W.compassName(m.heading)} · inclinaison ${T.signed(m.pitch)}° · roulis ${T.signed(m.roll)}°${m.spread > 2 ? ' · instable' : ''}` : info.textContent;
+    gpsEl.textContent = st.pos ? `Position : ± ${Math.round(st.pos.acc)} m` : st.gpsErr ? `Position ${st.gpsErr} : le relevé se fait sans` : 'Position : en attente…';
+  };
+  const onOri = (e) => {
+    if (e.alpha == null || e.beta == null || e.gamma == null || (e.type === 'deviceorientation' && e.absolute !== true)) return;
+    st.samples.push(T.attitude({ alpha: e.alpha, beta: e.beta, gamma: e.gamma }, screenAngle()));
+    if (st.samples.length > 8) st.samples.shift();
+    draw();
+  };
+  window.addEventListener('deviceorientationabsolute', onOri, true); window.addEventListener('deviceorientation', onOri, true);
+  const noSensor = setTimeout(() => { if (!st.samples.length) info.textContent = "Capteurs d'orientation indisponibles : le cap sera à saisir après la photo."; }, 2000);
+  if (navigator.geolocation) {
+    st.watch = navigator.geolocation.watchPosition((p) => { st.pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }; draw(); },
+      (e) => { st.gpsErr = e.code === 1 ? 'refusée' : 'indisponible'; draw(); }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+  } else st.gpsErr = 'indisponible';
+  draw();
+  $cam.addEventListener('close', () => {
+    window.removeEventListener('deviceorientationabsolute', onOri, true); window.removeEventListener('deviceorientation', onOri, true);
+    clearTimeout(noSensor); if (st.watch != null) navigator.geolocation.clearWatch(st.watch);
+    if (st.stream) st.stream.getTracks().forEach((t) => t.stop());
+    video.srcObject = null;
+  }, { once: true });
+  q('#camClose').onclick = close;
+  (async () => {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw Object.assign(new Error('absent'), { name: 'NotSupportedError' });
+      st.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      if (!$cam.open) { st.stream.getTracks().forEach((t) => t.stop()); return; }          // fermé pendant la demande d'autorisation
+      video.srcObject = st.stream; await video.play(); shoot.disabled = false;
+    } catch (e) {
+      msg.textContent = e && e.name === 'NotAllowedError' ? 'Caméra refusée. Autorise-la pour ce site dans les réglages de Chrome, ou utilise « Photo du téléphone » ci-dessous (le cap sera à saisir).'
+        : 'Caméra indisponible sur cet appareil. Utilise « Photo du téléphone » ou « Galerie » ci-dessous (le cap sera à saisir).';
+    }
+  })();
+  shoot.onclick = async () => {
+    if (st.busy || !video.videoWidth) return;
+    st.busy = true; shoot.disabled = true;
+    try {
+      const m = T.smooth(st.samples), { blob, w, h } = await Photos.shrink(video, video.videoWidth, video.videoHeight);
+      const pos = st.pos ? { lat: Math.round(st.pos.lat * 1e5) / 1e5, lon: Math.round(st.pos.lon * 1e5) / 1e5, acc: Math.round(st.pos.acc) } : null;
+      close();
+      if (m && m.n >= 3) createSurvey({ blob, w, h, att: m, src: 'sensors', pos, spread: m.spread });
+      else manualSheet({ blob, w, h, pos });
+    } catch (e) { msg.textContent = 'Photo impossible : ' + (e && e.message ? e.message : 'erreur inconnue') + '.'; st.busy = false; shoot.disabled = false; }
+  };
+  for (const inp of $cam.querySelectorAll('input[type=file]')) {                       // repli : photo du téléphone ou de la galerie, cap saisi à la main
+    inp.onchange = async () => {
+      const f = inp.files[0]; inp.value = '';
+      if (!f) return;
+      try {
+        if (f.size > 40e6) throw new Error('photo trop volumineuse');
+        const bmp = await createImageBitmap(f), r = await Photos.shrink(bmp, bmp.width, bmp.height);
+        if (bmp.close) bmp.close();
+        close(); manualSheet({ blob: r.blob, w: r.w, h: r.h, pos: null });
+      } catch (e) { msg.textContent = 'Photo illisible : ' + (e && e.message ? e.message : 'erreur inconnue') + '.'; }
+    };
+  }
+  $cam.showModal();
+}
+
+function manualSheet(d) {
+  sheet({
+    title: 'Cap de la photo',
+    body: `<p class="sub" style="margin:0;line-height:1.4">Pas de capteur d'orientation : indique vers où pointait l'appareil. Le croquis sera approximatif.</p>
+      ${fld('Cap du centre de la photo', 'heading', '', { unit: '°', hint: 'Depuis le nord : 0 = nord, 90 = est, 180 = sud, 270 = ouest. Lis-le sur une boussole en visant le centre de la photo.' })}
+      ${fld("Inclinaison de l'appareil", 'pitch', 0, { unit: '°', hint: "0 = horizontal, positif = visée vers le haut. Le roulis est supposé nul. L'angle de site des cibles n'est juste que si cette valeur l'est." })}`,
+    submit: 'Créer le relevé',
+    onSubmit: (fd) => {
+      const hd = num(fd.get('heading')), pt = num(fd.get('pitch'));
+      if (!inRange(hd, 0, 360)) return 'Le cap doit être entre 0° et 360°.';
+      if (!inRange(pt, -60, 60)) return "L'inclinaison doit être entre −60° et +60°.";
+      createSurvey({ ...d, att: { heading: hd % 360, pitch: pt, roll: 0 }, src: 'manual' });
+    }
+  });
+}
+
+async function createSurvey({ blob, w, h, att, src, pos, spread = 0 }) {
+  const id = uid(), now = Date.now();
+  try { await Photos.put(id, blob); }
+  catch (e) { sheet({ title: 'Relevé impossible', body: `<p class="sub" style="margin:0;line-height:1.4">La photo n'a pas pu être enregistrée sur cet appareil (${esc(e && e.message ? e.message : 'stockage indisponible')}). Libère de la place ou autorise le stockage, puis recommence.</p>` }); return; }
+  photoIds.add(id);
+  const sv = { id, at: now, name: `Relevé de ${new Date(now).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, folderId: S.folderId, spotId: S.spotId, w, h, fov: S.terrain.fov,
+    heading: r2(att.heading), pitch: r2(att.pitch), roll: r2(att.roll), src, pos: pos || null, marks: [] };
+  S.surveys.push(sv);
+  tab = 'terrain'; ter.open = id; ter.zoom = 1; ter.calib = null; ter.pick = nextToPlace(sv, null);
+  ter.note = src === 'manual' ? 'Cap saisi à la main : croquis approximatif.' : spread > 3 ? `L'appareil bougeait au déclenchement (± ${fx(spread, 1)}°) : vérifie le cap et le site, ou refais le relevé.` : '';
+  persist(); render();
+}
+
+// ---- réglages d'un relevé, étalonnage, export
+function surveySheet(sv) {
+  sheet({
+    title: 'Réglages du relevé',
+    body: `${fld('Nom', 'name', sv.name, { mode: 'text' })}
+      <div class="two">${fld('Cap', 'heading', r1(sv.heading), { unit: '°' })}${fld('Inclinaison', 'pitch', r1(sv.pitch), { unit: '°' })}</div>
+      <div class="two">${fld('Roulis', 'roll', r1(sv.roll), { unit: '°' })}${fld('Champ de vision', 'fov', r1(sv.fov), { unit: '°', hint: '20 à 120.' })}</div>
+      <p class="sub" style="margin:0;line-height:1.4">Cap, inclinaison et roulis viennent des capteurs au moment de la photo : corrige-les si la boussole était perturbée. Cap : depuis le nord magnétique (0 = nord, 90 = est). Roulis : positif si le côté droit de l'image est plus haut. Champ de vision : celui du grand côté de la photo (à étalonner avec le bouton du relevé).</p>`,
+    foot: `<button type="button" class="btn" data-act="delSurvey" data-id="${sv.id}" style="color:var(--err)">Supprimer</button>`,
+    onSubmit: (fd) => {
+      const name = String(fd.get('name')).trim(), hd = num(fd.get('heading')), pt = num(fd.get('pitch')), ro = num(fd.get('roll')), fv = num(fd.get('fov'));
+      if (!name) return 'Donne un nom au relevé.';
+      if (!inRange(hd, 0, 360)) return 'Le cap doit être entre 0° et 360°.';
+      if (!inRange(pt, -90, 90)) return "L'inclinaison doit être entre −90° et +90°.";
+      if (!inRange(ro, -180, 180)) return 'Le roulis doit être entre −180° et +180°.';
+      if (!inRange(fv, FOV_MIN, FOV_MAX)) return `Le champ de vision doit être entre ${FOV_MIN}° et ${FOV_MAX}°.`;
+      Object.assign(sv, { name: name.slice(0, 60), heading: hd % 360, pitch: pt, roll: ro, fov: fv });
+    }
+  });
+}
+function fovSheet() {
+  sheet({
+    title: 'Champ de vision',
+    body: `<p class="sub" style="margin:0;line-height:1.4">Angle couvert par le grand côté de la photo (66° en général pour un téléphone). Il sert à convertir un point de la photo en direction. Pour l'étalonner : dans un relevé, bouton « Étalonner le champ de vision ». La valeur s'applique aux prochains relevés ; chaque relevé garde la sienne.</p>
+      ${fld('Champ de vision par défaut', 'fov', fx(S.terrain.fov, 1), { unit: '°', hint: `${FOV_MIN} à ${FOV_MAX}.` })}`,
+    onSubmit: (fd) => { const v = num(fd.get('fov')); if (!inRange(v, FOV_MIN, FOV_MAX)) return `Le champ de vision doit être entre ${FOV_MIN}° et ${FOV_MAX}°.`; S.terrain.fov = r1(v); }
+  });
+}
+function calibSheet(sv, a, b) {
+  let done = false;
+  const sep = Math.hypot((a.u - b.u) * sv.w, (a.v - b.v) * sv.h) / Math.max(sv.w, sv.h);
+  const calc = (size, dist) => {
+    if (!inRange(size, 0.01, 5000) || !inRange(dist, 0.1, 5000)) return { err: 'Renseigne la distance réelle entre A et B et la distance de l\'appareil (en mètres).' };
+    if (sep < 0.15) return { err: `A et B sont trop proches sur la photo (${Math.round(sep * 100)} % du grand côté) : l'étalonnage serait imprécis. Touche deux points plus éloignés (au moins 15 %).` };
+    const ang = T.angleOfSize(size, dist), fov = T.calibrateFov(sv.w, sv.h, a, b, ang);
+    return fov > 0 ? { fov, ang } : { err: `Ces valeurs (${fx(ang, 1)}° entre A et B) sont incompatibles avec la photo : le champ de vision devrait sortir de ${FOV_MIN}°–${FOV_MAX}°. Vérifie les distances.` };
+  };
+  sheet({
+    title: 'Étalonner le champ de vision',
+    body: `<p class="sub" style="margin:0;line-height:1.4">Tu as touché deux points de la photo (écart : ${Math.round(sep * 100)} % du grand côté). Indique leur écart réel et la distance de l'appareil : l'application en déduit le champ de vision. Mieux vaut un grand objet proche vu de face (un mur de 10 m à 15 m) qu'un petit objet lointain.</p>
+      ${fld('Écart réel entre A et B', 'size', '', { unit: 'm', hint: 'Mesuré perpendiculairement à la direction de visée.' })}
+      ${fld("Distance de l'appareil à l'objet", 'dist', '', { unit: 'm' })}
+      <p class="sub" id="calTxt" style="margin:0;line-height:1.4" role="status"></p>`,
+    submit: 'Appliquer',
+    onSubmit: (fd) => {
+      const r = calc(num(fd.get('size')), num(fd.get('dist')));
+      if (r.err) return r.err;
+      sv.fov = r1(r.fov); S.terrain.fov = sv.fov; done = true;
+    },
+    onOpen: (form) => {
+      const draw = () => { const r = calc(num(form.elements.size.value), num(form.elements.dist.value)); form.querySelector('#calTxt').textContent = r.err ? '' : `Champ de vision calculé : ${fx(r.fov, 1)}° (actuel : ${fx(sv.fov, 1)}°).`; };
+      form.addEventListener('input', draw);
+      return () => { ter.calib = null; render(); };
+    }
+  });
+}
+function surveyExportSheet() {
+  const row = (kind, title, hint) => `<div class="card" style="display:flex;flex-direction:column;gap:10px"><div><b>${title}</b><br><span class="sub">${hint}</span></div><div class="row" style="gap:8px">${shareBtns('doSurveyExport', `data-kind="${kind}"`)}</div></div>`;
+  sheet({
+    title: 'Exporter le croquis',
+    body: row('top', 'Vue de dessus (PNG)', 'Tireur en bas, arcs de distance, nord magnétique. Fond blanc.') + row('profile', 'Profil en hauteur (PNG)', 'Distance horizontale et hauteur relative, échelle verticale indiquée. Fond blanc.')
+      + row('photo', 'Photo annotée (PNG)', 'La photo avec le nom, la distance, le site et le dénivelé de chaque cible.') + '<p class="sub" id="exst" role="status" style="margin:0;line-height:1.4"></p>'
+  });
+}
+async function doSurveyExport(d) {
+  const sv = surveyOf(ter.open);
+  if (!sv) return;
+  const pts = T.points(sv, targetsOf(sv)), base = `terrain-${X.slug(sv.name)}-${X.stamp()}`;
+  const warn = `Croquis indicatif : cap ± 5–10°, site ± 1° · ${dateFr()}`;
+  const notes = (kind) => [kind === 'top' ? `Champ de vision : ${fx(sv.fov, 0)}° · la flèche N est le nord magnétique` : `Cap ${T.bearing(sv.heading)} · hauteurs relatives à l'appareil photo`, warn];
+  try {
+    if (!pts.length) throw new Error("place d'abord au moins une cible");
+    let blob, name;
+    if (d.kind === 'top') { blob = await X.svgPng(T.topView(sv, pts, { pal: T.PAL_PRINT, title: `Vue de dessus · ${sv.name.slice(0, 34)}`, notes: notes('top') })); name = `${base}-dessus.png`; }
+    else if (d.kind === 'profile') { blob = await X.svgPng(T.profile(pts, { pal: T.PAL_PRINT, title: `Profil · ${sv.name.slice(0, 40)}`, notes: notes('profile') })); name = `${base}-profil.png`; }
+    else {
+      const photo = photoIds.has(sv.id) ? await Photos.get(sv.id) : null;
+      if (!photo) throw new Error('photo absente de cet appareil');
+      blob = await X.photoPng(photo, pts.map((p) => ({ u: p.u, v: p.v, name: p.name, detail: `${fx(p.dist, p.dist % 1 ? 1 : 0)} m · site ${T.signed(p.el)}° · ${T.signed(p.h)} m` })), [`${sv.name} · cap ${T.bearing(sv.heading)}`, warn]);
+      name = `${base}-photo.png`;
+    }
+    const res = await X.deliver(blob, name, d.how);
+    tell('#exst', res === 'annulé' ? '' : `${name} : ${res}.`);
+  } catch (e) { tell('#exst', 'Export impossible : ' + (e && e.message ? e.message : 'erreur inconnue') + '.'); }
+}
+
 // ------------------------------------------------------------------ actions
 const A = {
-  tab: (d) => { tab = d.v; },
+  tab: (d) => { tab = d.v; ter.calib = null; },
   unit: (d) => { S.unit = d.v; },
   dist: (d) => { S.dist = Math.min(2000, Math.max(5, S.dist + Number(d.d))); },
   setDist: (d) => { S.dist = Number(d.v); },
@@ -795,10 +1111,15 @@ const A = {
   },
   addTarget: () => targetSheet(null),
   editTarget: (d) => targetSheet(d.id),
-  delTarget: (d) => { const sp = spot(); sp.targets = sp.targets.filter((t) => t.id !== d.id); $sheet.close(); },
+  delTarget: (d) => {
+    const sp = spot(); sp.targets = sp.targets.filter((t) => t.id !== d.id);
+    S.surveys.forEach((sv) => { sv.marks = sv.marks.filter((m) => m.tid !== d.id); });     // sa position sur les photos disparaît avec elle
+    $sheet.close();
+  },
   pick: (d) => pickSheet(d.kind),
   pickSet: (d) => {
     if (d.kind === 'folder') { S.folderId = d.id; S.spotId = folder().spots[0].id; } else S.spotId = d.id;
+    ter.open = null; ter.calib = null;
     $sheet.close();
   },
   pickRename: (d) => {
@@ -811,9 +1132,15 @@ const A = {
       const sp = { id: uid(), name: 'Emplacement 1', targets: [] }, f = { id: uid(), name, spots: [sp] };
       S.folders.push(f); S.folderId = f.id; S.spotId = sp.id;
     } else { const sp = { id: uid(), name, targets: [] }; folder().spots.push(sp); S.spotId = sp.id; }
+    ter.open = null; ter.calib = null;
     $sheet.close();
   },
   pickDel: (d) => {
+    const used = S.surveys.some((x) => (d.kind === 'folder' ? x.folderId === S.folderId : x.spotId === S.spotId));
+    if (used && (d.kind === 'folder' ? S.folders.length > 1 : folder().spots.length > 1)) {       // les relevés du Terrain ne disparaissent pas en silence
+      const e = $sheet.querySelector('.err'); if (e) e.textContent = `${d.kind === 'folder' ? 'Ce dossier contient' : 'Cet emplacement contient'} des relevés du Terrain : supprime-les d'abord (onglet Terrain).`;
+      return;
+    }
     if (d.kind === 'folder') {
       if (S.folders.length < 2) return;
       S.folders = S.folders.filter((f) => f.id !== S.folderId); S.folderId = S.folders[0].id; S.spotId = S.folders[0].spots[0].id;
@@ -823,7 +1150,45 @@ const A = {
     }
     $sheet.close();
   },
-  closeSheet: () => $sheet.close()
+  closeSheet: () => $sheet.close(),
+  // Terrain
+  newSurvey: () => { captureSheet(); },
+  openSurvey: (d) => {
+    const sv = surveyOf(d.id); if (!sv) return;
+    ter.open = d.id; ter.zoom = 1; ter.calib = null; ter.note = ''; ter.pick = nextToPlace(sv, null);
+  },
+  closeSurvey: () => {
+    if (ter.open && photoUrls.has(ter.open)) { URL.revokeObjectURL(photoUrls.get(ter.open)); photoUrls.delete(ter.open); }
+    ter.open = null; ter.calib = null; ter.note = '';
+  },
+  pickTarget: (d) => { ter.pick = ter.pick === d.id ? null : d.id; ter.calib = null; },
+  zoom: (d) => { ter.zoom = Number(d.v); },
+  shotTap: (d, el, ev) => {
+    const sv = surveyOf(ter.open);
+    if (!sv || !photoIds.has(sv.id) || !ev) return;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const u = Math.round(Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) * 1e4) / 1e4, v = Math.round(Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)) * 1e4) / 1e4;
+    if (ter.calib) {
+      if (ter.calib.pts.length < 2) ter.calib.pts.push({ u, v });
+      if (ter.calib.pts.length === 2) { const [a, b] = ter.calib.pts; setTimeout(() => calibSheet(sv, a, b), 0); }
+      return;
+    }
+    if (!ter.pick) { ter.note = "Choisis d'abord une cible dans la liste, puis touche-la sur la photo."; return; }
+    sv.marks = [...sv.marks.filter((m) => m.tid !== ter.pick), { tid: ter.pick, u, v }];
+    ter.note = ''; ter.pick = nextToPlace(sv, ter.pick);
+  },
+  delMark: (d) => { const sv = surveyOf(ter.open); if (sv) { sv.marks = sv.marks.filter((m) => m.tid !== d.id); ter.pick = d.id; } },
+  useSketch: (d) => { const sv = surveyOf(ter.open), t = sv && targetsOf(sv).find((x) => x.id === d.id); if (t) t.useSketch = !t.useSketch; },
+  calibStart: () => { ter.calib = ter.calib ? null : { pts: [] }; },
+  surveySheet: () => { const sv = surveyOf(ter.open); if (sv) surveySheet(sv); },
+  fovSheet,
+  surveyExport: surveyExportSheet, doSurveyExport,
+  delSurvey: (d, el) => {
+    if (!el.dataset.armed) { el.dataset.armed = '1'; el.textContent = 'Appuie encore pour supprimer'; return; }       // deux appuis : la photo est effacée pour de bon
+    S.surveys = S.surveys.filter((x) => x.id !== d.id); dropPhoto(d.id);
+    ter.open = null; ter.calib = null; $sheet.close();
+  }
 };
 
 document.addEventListener('click', (ev) => {
@@ -838,7 +1203,7 @@ document.addEventListener('click', (ev) => {
   if (ev.target === $sheet) { $sheet.close(); return; }          // clic sur le fond
   const el = ev.target.closest('[data-act]');
   if (!el || !A[el.dataset.act]) return;
-  A[el.dataset.act](el.dataset, el);
+  A[el.dataset.act](el.dataset, el, ev);
   persist(); render();
 });
 
@@ -875,6 +1240,7 @@ document.addEventListener('visibilitychange', () => { wake(); if (document.visib
 render();
 wake();
 autoWx();
+syncPhotos();
 setInterval(() => { if (!document.hidden && !$sheet.open && (tab === 'tir' || tab === 'meteo')) render(); }, 60000);   // « il y a X min »
 navigator.storage?.persist?.().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});

@@ -1,5 +1,6 @@
 // État de l'application, profils et sauvegarde locale (localStorage). Aucune dépendance.
 export const KEY = 'ballistique.v1';
+export const FOV_DEFAULT = 66, FOV_MIN = 20, FOV_MAX = 120;      // champ de vision (° du grand côté de la photo) de l'onglet Terrain
 export const uid = () => Math.random().toString(36).slice(2, 9);
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // Accepte "0,132" comme "0.132".
@@ -34,7 +35,9 @@ export function defaults() {
     folders: [folder], folderId: folder.id, spotId: spot.id,
     table: { from: 50, to: 120, step: 10, cols: ['v', 'up', 'side'] },
     theme: 'dark', wake: true,
-    coriolis: { on: false, lat: null }          // la latitude n'est jamais écrite dans la sauvegarde (voir exportData)
+    coriolis: { on: false, lat: null },         // la latitude n'est jamais écrite dans la sauvegarde (voir exportData)
+    // Terrain (étape 4) : relevés (voir checkSurvey) ; les photos sont dans IndexedDB (js/photos.js), pas ici
+    surveys: [], terrain: { fov: FOV_DEFAULT }
   };
 }
 
@@ -54,10 +57,12 @@ export const THEMES = Object.keys(THEME_META);
 export const UNIT_KEYS = ['clicks', 'mrad', 'moa', 'cm'];
 
 // Fichier de sauvegarde. La position GPS n'en fait pas partie : un fichier qu'on envoie ne doit pas dire où on tire.
-// Pour la même raison la latitude du réglage Coriolis n'y est pas : seul « activé ou non » est conservé.
+// Pour la même raison la latitude du réglage Coriolis n'y est pas : seul « activé ou non » est conservé, et les relevés du Terrain
+// n'emportent ni la position GPS du poste de tir ni leur photo (elle reste dans l'appareil).
 export function exportData(state) {
-  const { weather: w, coriolis: c, ...rest } = state;
-  const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' }, coriolis: { on: !!(c && c.on) } }));
+  const { weather: w, coriolis: c, surveys, ...rest } = state;
+  const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' }, coriolis: { on: !!(c && c.on) },
+    surveys: (surveys || []).map(({ pos, ...sv }) => sv) }));
   return { app: 'balistique', v: 1, exportedAt: new Date().toISOString(), data };
 }
 
@@ -140,6 +145,34 @@ export function curveInfo(points, machMuzzle) {
   return { n: points.length, lo, hi, aboveTop: machMuzzle > hi, noSubsonic: lo > 0.8 };
 }
 
+// ---------------------------------------------------------------- relevés du Terrain
+export const MAX_SURVEYS = 100, MAX_MARKS = 200;
+const cut = (x, n) => String(x).slice(0, n);
+
+// Relevé d'un fichier (entrée non fiable) → relevé propre, ou Error en français. Pas de ...raw : seuls les champs connus passent.
+// w, h : taille de la photo (px) ; fov : champ de vision du grand côté (°) ; heading, pitch, roll : attitude de l'appareil (°) ;
+// marks : cibles placées { tid, u, v } (fractions de la largeur et de la hauteur de la photo) ; pos : position du poste de tir (jamais sauvegardée).
+export function checkSurvey(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('Relevé du Terrain illisible.');
+  const name = str(raw.name, 'Relevé'), who = `Relevé « ${cut(name, 30)} » : `;
+  const num_ = (k, a, b) => { if (!fin(raw[k], a, b)) throw new Error(`${who}valeur invalide pour ${k}.`); return raw[k]; };
+  const marks = new Map();
+  for (const m of (Array.isArray(raw.marks) ? raw.marks : []).slice(0, MAX_MARKS)) {
+    if (!m || typeof m.tid !== 'string' || !fin(m.u, 0, 1) || !fin(m.v, 0, 1)) throw new Error(`${who}cible placée illisible.`);
+    marks.set(m.tid, { tid: m.tid, u: m.u, v: m.v });                    // une seule position par cible : la dernière
+  }
+  const p = raw.pos;
+  return {
+    id: str(raw.id, uid()), at: fin(raw.at, 0, 4e12) ? raw.at : Date.now(), name: cut(name, 60),
+    folderId: str(raw.folderId, ''), spotId: str(raw.spotId, ''),
+    w: Math.round(num_('w', 16, 12000)), h: Math.round(num_('h', 16, 12000)), fov: num_('fov', FOV_MIN, FOV_MAX),
+    heading: ((num_('heading', -720, 720) % 360) + 360) % 360, pitch: num_('pitch', -90, 90), roll: num_('roll', -180, 180),
+    src: raw.src === 'sensors' ? 'sensors' : 'manual',
+    pos: p && fin(p.lat, -90, 90) && fin(p.lon, -180, 180) ? { lat: p.lat, lon: p.lon, acc: fin(p.acc, 0, 1e6) ? p.acc : 0 } : null,
+    marks: [...marks.values()]
+  };
+}
+
 // Valide et normalise un fichier importé (entrée non fiable) → état complet, ou lève une Error en français.
 export function sanitize(raw) {
   const d = raw && raw.app === 'balistique' && raw.data ? raw.data : raw;
@@ -168,7 +201,7 @@ export function sanitize(raw) {
       spots: f.spots.slice(0, 50).map((s) => ({
         id: str(s && s.id, uid()), name: str(s && s.name, 'Emplacement'),
         targets: (Array.isArray(s && s.targets) ? s.targets : []).filter((t) => t && fin(t.dist, 1, 2000)).slice(0, 200)
-          .map((t) => ({ id: str(t.id, uid()), name: str(t.name, 'Cible'), dist: t.dist }))
+          .map((t) => ({ id: str(t.id, uid()), name: str(t.name, 'Cible'), dist: t.dist, ...(t.useSketch === true ? { useSketch: true } : {}) }))
       }))
     };
   }) : base.folders;
@@ -177,6 +210,14 @@ export function sanitize(raw) {
   wx.at = fin(w.at, 0, 4e12) ? w.at : Date.now();
   const folder = folders.find((f) => f.id === d.folderId) || folders[0];
   const wind = d.wind || {};
+  // relevés du Terrain : seuls ceux dont l'emplacement existe encore ; les cibles placées sont limitées à celles qui existent
+  const spots = new Map(folders.flatMap((f) => f.spots.map((s) => [s.id, { fid: f.id, ids: new Set(s.targets.map((t) => t.id)) }])));
+  const seen = new Set();
+  const surveys = (Array.isArray(d.surveys) ? d.surveys : []).slice(0, MAX_SURVEYS).map(checkSurvey).filter((sv) => {
+    const sp = spots.get(sv.spotId);
+    if (!sp || sp.fid !== sv.folderId || seen.has(sv.id)) return false;
+    seen.add(sv.id); sv.marks = sv.marks.filter((m) => sp.ids.has(m.tid)); return true;
+  });
   return {
     ...base, v: 1, profiles, folders, weather: wx,                 // pas de ...d : seuls les champs connus passent
     activeId: (profiles.find((p) => p.id === d.activeId) || profiles[0]).id,
@@ -192,7 +233,8 @@ export function sanitize(raw) {
       cols: Array.isArray(d.table && d.table.cols) && d.table.cols.length ? d.table.cols.filter((c) => typeof c === 'string').slice(0, 10) : base.table.cols
     },
     wake: d.wake !== false,
-    coriolis: { on: !!d.coriolis && d.coriolis.on === true, lat: fin(d.coriolis && d.coriolis.lat, -90, 90) ? d.coriolis.lat : null }
+    coriolis: { on: !!d.coriolis && d.coriolis.on === true, lat: fin(d.coriolis && d.coriolis.lat, -90, 90) ? d.coriolis.lat : null },
+    surveys, terrain: { fov: fin(d.terrain && d.terrain.fov, FOV_MIN, FOV_MAX) ? d.terrain.fov : FOV_DEFAULT }
   };
 }
 

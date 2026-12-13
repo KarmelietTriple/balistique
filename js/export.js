@@ -1,6 +1,6 @@
 // Export : CSV, image PNG, sauvegarde JSON, et livraison du fichier (partage Android ou téléchargement).
 // csv() et slug() sont purs ; png() et deliver() demandent un navigateur.
-// L'étape 4 (croquis du terrain) réutilise deliver() pour exporter ses images.
+// L'étape 4 (croquis du terrain) réutilise deliver() et ajoute svgPng() et photoPng() en fin de fichier.
 
 // ---------------------------------------------------------------- utilitaires
 export const slug = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
@@ -90,4 +90,57 @@ export async function deliver(blob, filename, how = 'download') {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(href), 60000);
   return 'téléchargé';
+}
+
+// ---------------------------------------------------------------- images du Terrain (étape 4)
+const toPng = (cv) => new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('Image non générée'))), 'image/png'));
+
+// Dessin SVG (palette d'impression : fond blanc, aucune variable CSS) → PNG de la largeur donnée. Le SVG est rendu comme une image :
+// il n'a pas accès aux polices de la page, il utilise donc les polices génériques du téléphone.
+export async function svgPng(svg, width = 1080) {
+  const m = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+  if (!m) throw new Error('Dessin illisible');
+  const height = Math.round(+m[2] * width / +m[1]);
+  const img = new Image();
+  await new Promise((res, rej) => {
+    img.onload = res; img.onerror = () => rej(new Error('Image non générée'));
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg.replace('<svg ', `<svg width="${width}" height="${height}" `));
+  });
+  const cv = document.createElement('canvas'); cv.width = width; cv.height = height;
+  const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, width, height); g.drawImage(img, 0, 0, width, height);
+  return toPng(cv);
+}
+
+// Photo annotée : la photo (taille d'origine) avec un repère et une étiquette par cible, et un bandeau blanc en bas.
+// marks : [{ u, v, name, detail }] (u, v = fractions de la largeur et de la hauteur) ; foot : lignes du bandeau.
+export async function photoPng(blob, marks, foot = []) {
+  const bmp = await createImageBitmap(blob), W = bmp.width, H = bmp.height, L = Math.max(W, H), fs = Math.round(L * 0.022), r = L * 0.011, lh = Math.round(fs * 1.25);
+  await Promise.all(['600 30px "IBM Plex Sans"', '400 22px "IBM Plex Sans"'].map((f) => document.fonts.load(f).catch(() => {})));
+  const SANS = '"IBM Plex Sans", system-ui, sans-serif', barH = foot.length ? Math.round(foot.length * lh + fs) : 0;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H + barH;
+  const g = cv.getContext('2d'); g.drawImage(bmp, 0, 0); g.textBaseline = 'alphabetic';
+  const boxes = marks.map((m) => {
+    g.font = `600 ${fs}px ${SANS}`; const w1 = g.measureText(m.name).width; g.font = `400 ${Math.round(fs * 0.9)}px ${SANS}`;
+    const w = Math.max(w1, g.measureText(m.detail).width) + fs * 0.8, x = m.u * W, y = m.v * H, right = x + r * 1.8 + w < W;
+    return { m, x, y, w, h: lh * 2 + fs * 0.3, bx: right ? x + r * 1.8 : x - r * 1.8 - w, by: Math.min(Math.max(y - lh, 2), H - lh * 2 - fs * 0.3 - 2) };
+  });
+  const placed = [];
+  for (const b of boxes.slice().sort((p, q) => p.by - q.by)) {           // étiquettes sans chevauchement
+    while (placed.some((p) => b.bx < p.bx + p.w && p.bx < b.bx + b.w && b.by < p.by + p.h && p.by < b.by + b.h) && b.by + b.h < H - 2) b.by += lh * 0.6;
+    placed.push(b);
+  }
+  for (const b of boxes) {
+    g.lineWidth = r * 0.45; g.strokeStyle = '#000'; g.beginPath(); g.arc(b.x, b.y, r, 0, 7); g.stroke();
+    g.lineWidth = r * 0.22; g.strokeStyle = '#fff'; g.beginPath(); g.arc(b.x, b.y, r, 0, 7); g.stroke();
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(b.x, b.y, r * 0.18, 0, 7); g.fill();
+    g.fillStyle = 'rgba(0,0,0,.72)'; g.fillRect(b.bx, b.by, b.w, b.h);
+    g.fillStyle = '#fff'; g.textAlign = 'left';
+    g.font = `600 ${fs}px ${SANS}`; g.fillText(b.m.name, b.bx + fs * 0.4, b.by + lh * 0.95);
+    g.font = `400 ${Math.round(fs * 0.9)}px ${SANS}`; g.fillText(b.m.detail, b.bx + fs * 0.4, b.by + lh * 1.95);
+  }
+  if (barH) {
+    g.fillStyle = '#fff'; g.fillRect(0, H, W, barH); g.fillStyle = '#000'; g.font = `400 ${Math.round(fs * 0.85)}px ${SANS}`;
+    foot.forEach((l, i) => g.fillText(l, fs * 0.6, H + lh * (i + 1) + fs * 0.1));
+  }
+  return toPng(cv);
 }

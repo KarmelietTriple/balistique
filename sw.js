@@ -1,11 +1,11 @@
 // Service worker : l'application fonctionne hors-ligne (cache de l'ensemble des fichiers).
 // Incrémenter VERSION à chaque modification des fichiers pour que les téléphones se mettent à jour.
-const VERSION = 'ballistique-v1.3.0';
+const VERSION = 'ballistique-v1.4.0';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css', 'fonts/fonts.css',
   'fonts/IBMPlexMono-500.woff2', 'fonts/IBMPlexMono-600.woff2',
   'fonts/IBMPlexSans-400.woff2', 'fonts/IBMPlexSans-500.woff2', 'fonts/IBMPlexSans-600.woff2',
-  'js/app.js', 'js/ballistics.js', 'js/drag-tables.js', 'js/store.js', 'js/weather.js', 'js/reticle.js', 'js/export.js',
+  'js/app.js', 'js/ballistics.js', 'js/drag-tables.js', 'js/store.js', 'js/weather.js', 'js/reticle.js', 'js/export.js', 'js/terrain.js', 'js/photos.js',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'
 ];
 

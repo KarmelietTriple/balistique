@@ -3,7 +3,7 @@
 Application web installable, en français, pour Chrome sur Android. Aucune dépendance, aucune étape de
 build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne hors-ligne une fois installée.
 
-## État : étape 3 faite, y compris la courbe de traînée perso, sauf le Bluetooth
+## État : étapes 1 à 4 faites (y compris la courbe de traînée perso), sauf le Bluetooth
 
 | Étape | Contenu | État |
 |---|---|---|
@@ -12,7 +12,7 @@ build : ce sont des fichiers statiques (HTML, CSS, JavaScript). Elle fonctionne 
 | 3 | Coriolis, dérive gyroscopique, multi-BC (BC par vitesse) | **faite** (voir « Étape 3 ») |
 | 3 bis | Courbe de traînée personnalisée (table Mach / Cd) | **faite** (voir « Courbe de traînée personnalisée ») |
 | 3 ter | Bluetooth (Kestrel) | à faire (testable seulement sur le téléphone) |
-| 4 | Terrain : croquis du champ de tir depuis une photo (voir « Étape 4 » plus bas) | à cadrer (l'étape 2 est faite : l'export est prêt) |
+| 4 | Terrain : croquis du champ de tir depuis une photo | **faite** (voir « Étape 4 »), à vérifier sur le téléphone (caméra et boussole réelles) |
 
 Déjà dans le moteur : sensibilité de la poudre à la température (champ du profil, 0 = désactivée),
 conditions du zéro distinctes des conditions de tir, facteur de stabilité de Miller.
@@ -53,7 +53,7 @@ la liste `themes` de `js/app.js` ; les tests signalent un oubli.
   une correction à droite (vent de droite). Le texte donne les mêmes valeurs en toutes lettres.
 * FFP : valable à tous les grossissements. SFP : le réticule n'est juste qu'à son grossissement d'étalonnage ; on saisit le grossissement
   actuel et celui d'étalonnage, la lecture est mise à l'échelle, et **sans ces deux valeurs aucun repère n'est affiché**.
-* Réglages enregistrés par profil. Aucun onglet ajouté (la barre reste à 5 onglets jusqu'à l'étape 4).
+* Réglages enregistrés par profil. Aucun onglet ajouté à ce stade (la barre passe à 6 onglets avec l'étape 4).
 
 ## Étape 3 — ce qui a été fait (sans le Bluetooth)
 
@@ -119,41 +119,63 @@ Fiche du profil → « Courbe de traînée personnalisée (facultatif) ». Pour 
 * Interface (Chromium) : la table G7 convertie, collée dans la feuille, donne exactement les chiffres du profil « G7 + BC » ; l'écran Tir affiche exactement le résultat du moteur ;
   lecture d'un CSV (en-tête, « ; », décimale « , »), fichier trop gros, refus avec numéro de ligne, 320 px sans débordement.
 
-## Étape 4 (à cadrer) — onglet « Terrain » : croquis du champ de tir depuis une photo
+## Étape 4 — ce qui a été fait : onglet « Terrain », croquis du champ de tir depuis une photo
 
-But : photographier les cibles depuis le poste de tir et obtenir un croquis simplifié (vue de dessus + profil en
-hauteur) avec la position, la distance et le dénivelé de chaque cible.
+Sixième onglet (Tir, Cibles, **Terrain**, Tableau, Météo, Plus). Principe retenu : **semi-manuel, aidé par les capteurs du téléphone** (aucune analyse d'image).
 
-**Principe retenu : semi-manuel, aidé par les capteurs du téléphone** (pas d'analyse d'image automatique).
+**Faire un relevé** (Terrain → « Nouveau relevé »).
+* Viseur plein écran (`getUserMedia`, caméra arrière, croix centrale). En direct : cap, inclinaison et roulis (`deviceorientationabsolute`, indiqués « instable » s'ils bougent de plus de 2°)
+  et précision du GPS. Au bouton « Déclencher » on garde la **moyenne des dernières lectures** des capteurs (8 au plus, moyenne circulaire pour le cap) ; si elles s'écartaient de plus de 3°
+  (appareil qui bougeait), le relevé s'ouvre avec un avertissement.
+* **Repli** sans caméra (refusée ou absente) ou pour une photo déjà prise : « Photo du téléphone » (`<input type=file capture>`) ou « Galerie », puis le **cap est saisi à la main**
+  (avec l'inclinaison, 0° par défaut ; roulis supposé nul). Même chose si les capteurs d'orientation ne répondent pas. Le relevé le dit (« Cap saisi à la main : croquis approximatif »).
+* Le relevé est rattaché à l'**emplacement** (donc au dossier) choisi dans Cibles. Photo réduite à 1600 px (JPEG), rangée dans **IndexedDB** (pas dans localStorage) ; le relevé lui-même
+  (cap, cibles placées…) est dans l'état de l'application. Cap, inclinaison, roulis et champ de vision se corrigent après coup (« Réglages du relevé »).
 
-1. « Nouveau relevé » : appareil photo dans l'application (`getUserMedia`, caméra arrière, viseur central). Au
-   déclenchement on enregistre la position GPS (avec sa précision), le cap (`deviceorientationabsolute`),
-   le tangage et le roulis. Repli : `<input type=file capture>` + cap saisi à la main.
-2. Sur la photo, on touche chaque cible (choisie dans la liste de l'écran Cibles). Pixel → direction par rotation 3D
-   avec le champ de vision horizontal (défaut ≈ 66°, réglable, à étalonner une fois), le tangage et le roulis :
-   on obtient l'azimut et l'angle de site de chaque cible.
-3. La distance de chaque cible vient de la liste Cibles (télémètre), pas de la photo. Position = distance × direction :
-   distance horizontale D·cos(site), dénivelé D·sin(site).
-4. Sorties : vue de dessus (tireur en bas, arcs de distance, nord magnétique), profil (distance en abscisse, hauteur
-   relative en ordonnée, échelle verticale exagérée et indiquée), photo annotée (nom, distance, dénivelé).
-   Export PNG par `deliver()` de `js/export.js` (étape 2).
-5. Liens avec le calculateur : un relevé est rattaché à un Emplacement / Dossier de l'écran Cibles ; l'angle de site
-   d'une cible peut alimenter son calcul (case « utiliser l'angle du croquis », désactivée par défaut).
+**Placer les cibles.** On choisit une cible dans la liste (celles de l'écran Cibles ; la suivante à placer se choisit toute seule) puis on **touche son centre sur la photo**. Zoom ×1 / ×2 / ×4 pour viser
+plus finement. Chaque cible placée affiche sa distance (celle du télémètre, jamais déduite de la photo), son **cap**, son **angle de site** et son **dénivelé** D·sin(site) ;
+la distance horizontale est D·cos(site). On déplace une cible en la replaçant, on la retire avec « Retirer ».
 
-Limites à annoncer :
-* Pas de détection automatique des cibles ni de distance déduite de la photo seule. Une aide par IA (API Claude)
-  pourrait proposer les cibles, mais elle exige internet et une clé API payante, et reste approximative : option ultérieure.
-* Précision : les angles entre cibles d'une même photo sont bons (pixels, quelques % selon l'étalonnage du champ de vision) ;
-  le cap absolu l'est moins (± 5 à 10°, perturbé par l'acier, l'arme, un véhicule) ; l'angle de site est à ± 1°.
-  Suffisant pour un croquis, pas pour remplacer la mesure d'angle de site faite pour tirer.
-* « Topographie » = hauteurs des cibles et pieds de cible. Pas de fond de carte hors-ligne, et les modèles d'altitude
-  publics (30 à 90 m de résolution) sont trop grossiers pour des tirs de 50 à 300 m.
-* Photos dans IndexedDB (réduites à ~1600 px), pas dans localStorage.
-* La barre d'onglets passe à 6 onglets (≈ 56 px chacun) : vérifier la lisibilité sur petit écran.
+**Géométrie** (`js/terrain.js`, sans DOM, testé).
+* Pixel → direction par rotation 3D : caméra sans distorsion, point principal au centre, focale f = (grand côté / 2) / tan(champ / 2). La matrice des capteurs est celle de la spécification W3C
+  (R = Rz(α)·Rx(β)·Ry(γ)) ; **la rotation de l'écran** (`screen.orientation.angle`) est prise en compte, sinon un téléphone tenu en paysage donnerait 90° de roulis. Le relevé garde cap / inclinaison / roulis
+  (le calcul en dérive la direction de chaque pixel), pas les angles bruts des capteurs.
+* **Champ de vision** : par défaut **66° sur le grand côté de la photo** (valable en portrait comme en paysage : c'est la définition retenue à la place de « champ horizontal »). Il est propre à chaque relevé,
+  avec une valeur par défaut réglable (Terrain → « Champ de vision »). **Étalonnage** (à faire une fois, avec le flux de l'application elle-même, qui peut être rogné par rapport à l'appareil photo du téléphone) :
+  « Étalonner le champ de vision » dans un relevé → on touche deux points d'un objet dont on connaît la largeur et la distance (un mur de 10 m vu de face à 15 m, par exemple) → le champ de vision est déduit de l'angle entre les deux rayons.
+  Deux points distants de moins de 15 % du grand côté sont refusés (trop imprécis), un angle impossible aussi (champ hors de 20°–120°) : rien n'est deviné.
 
-Tests prévus : module pur `js/terrain.js` (sans DOM) testé comme le moteur (relevé synthétique de cibles aux
-positions connues → positions retrouvées à ± 2 %), et capteurs simulés avec Playwright (géolocalisation, orientation,
-caméra factice). Le matériel réel (caméra, boussole) ne se teste que sur le téléphone.
+**Sorties** (bouton « Exporter » du relevé : PNG par `deliver()`, Partager ou Télécharger, comme le tableau).
+* **Vue de dessus** : tireur en bas, cap de la photo vers le haut, arcs de distance « ronds » (1, 2 ou 5 × 10^k m), champ de la photo en pointillés, **flèche du nord magnétique** (le cap vient de la boussole du téléphone).
+* **Profil** : distance horizontale en abscisse, hauteur relative à l'appareil photo en ordonnée ; **échelle verticale exagérée** (×1 à ×100 selon le relief) toujours indiquée en toutes lettres.
+* **Photo annotée** : la photo avec un repère et une étiquette (nom, distance, site, dénivelé) par cible, et un bandeau blanc.
+* Vue de dessus et profil exportés sont sur **fond blanc** (imprimables) ; à l'écran ils suivent le thème. Ils sont dessinés en SVG puis rendus en PNG avec les polices génériques du téléphone.
+
+**Lien avec le calculateur.** Sur chaque cible placée, case **« Utiliser cet angle de site dans l'écran Cibles »** (désactivée par défaut). Cochée, la correction de cette cible utilise l'angle du croquis (celui du relevé
+le plus récent qui la place) au lieu du réglage « Angle de site » de l'écran Tir ; la carte de la cible le dit (« Site +3.2° d'après le croquis »). Seul l'écran Cibles l'utilise : Tir et Tableau gardent le réglage Tir.
+Comme la mesure faite pour tirer, le croquis donne l'angle à ± 1° environ : pas mieux.
+
+**Données et vie privée.**
+* Rien n'est envoyé : caméra, capteurs et GPS sont traités sur l'appareil. La position du poste de tir (arrondie à ≈ 1 m, avec sa précision) est conservée dans le relevé mais **jamais exportée** (ni PNG, ni sauvegarde).
+  Une photo prise dans la galerie n'a pas de position.
+* **Sauvegarde JSON** : elle contient les relevés (cap, champ de vision, cibles placées, case « utiliser l'angle ») mais **ni la position GPS ni les photos**. Vue de dessus et profil se redessinent sans la photo ;
+  un relevé restauré sans sa photo s'affiche « Photo absente » (on ne peut plus y placer de cible ni exporter la photo annotée). Une restauration **refuse le fichier** si un relevé est invalide (valeur hors plage, champ inconnu, marque hors de la photo) et écarte les relevés d'un emplacement ou d'un dossier inconnu,
+  les doublons et les marques sur des cibles qui n'existent plus ; les photos qui n'appartiennent plus à aucun relevé sont effacées d'IndexedDB (au démarrage et après une restauration).
+* Garde-fous : supprimer une cible retire sa position de tous les relevés ; un emplacement ou un dossier qui contient des relevés **refuse d'être supprimé** (supprime d'abord les relevés) ; supprimer un relevé demande
+  deux appuis et efface sa photo.
+
+**Précision** (annoncée aussi dans l'application). Les angles entre cibles d'une même photo sont bons : avec des cibles à positions connues, les positions sont retrouvées à ± 0.1 % de la distance à partir des pixels enregistrés,
+et à ± 2 % avec la précision d'un toucher du doigt (1 px sur un écran de 390 px). Un champ de vision faux de 3 % change l'écart angulaire entre cibles de moins de 4 %. Le **cap absolu** est moins bon : ± 5 à 10°
+(l'acier, l'arme, un véhicule perturbent la boussole) ; un cap faux fait tourner tout le croquis sans changer les distances entre cibles. L'**angle de site** est à ± 1° (une inclinaison fausse de 1° décale tous les sites de ≈ 1°).
+Suffisant pour un croquis, pas pour remplacer la mesure d'angle de site faite pour tirer.
+
+**Limites.**
+* Pas de détection automatique des cibles ni de distance déduite de la photo ; pas de fond de carte hors-ligne ni de modèle d'altitude (30 à 90 m de résolution : trop grossier pour 50 à 300 m). « Topographie » = hauteurs des cibles (point visé).
+  Une aide par IA (API Claude) pourrait proposer les cibles, mais elle exige internet et une clé payante : option ultérieure.
+* **Non testé sur un vrai téléphone** : la caméra, la boussole et le GPS réels. Les tests utilisent la caméra factice de Chromium et des capteurs simulés ; la convention des capteurs (sens du cap, du roulis, rotation d'écran) est validée par des
+  cas calculés à la main, mais **à vérifier au premier relevé** : viser un repère dont le cap est connu (boussole), lever l'appareil (le site doit être positif) et l'incliner vers la droite (le roulis est positif si le côté droit de l'image monte).
+* Le champ de vision réel dépend de l'objectif choisi par Chrome : d'où l'étalonnage, à refaire si l'on change de téléphone.
+* La barre de 6 onglets a été vérifiée jusqu'à 320 px de large (libellés resserrés sous 380 px) ; à confirmer sur le téléphone.
 
 ## Mettre en ligne et installer sur le téléphone
 
@@ -175,7 +197,7 @@ Les profils, cibles et réglages sont enregistrés dans le navigateur du télép
 
 ```
 python3 -m http.server 8080        # puis ouvrir http://localhost:8080
-npm test                           # moteur + modules de l'étape 2 (sans réseau, sans dépendance)
+npm test                           # moteur + modules (étapes 2 à 4, sans réseau, sans dépendance)
 npm run test:e2e                   # parcours complet dans Chromium (nécessite Playwright, sinon ignoré)
 ```
 
@@ -193,15 +215,21 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
 * **D. Étape 3** (38 contrôles) : Coriolis, dérive gyroscopique, multi-BC, détail dans la rubrique **Validation** de l'étape 3.
 * **E. Courbe de traînée personnalisée** (9 contrôles) : recoupement `py_ballisticcalc` (3 cas, dans la partie D) et identités exactes, voir la rubrique suivante.
+* **G. Terrain** : voir `test/modules.mjs` ci-dessous (module pur `js/terrain.js`, testé comme le moteur).
 
-`node test/modules.mjs` (121 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+`node test/modules.mjs` (185 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
 délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
 (aller-retour, fichiers invalides ou hostiles), réglages de l'étape 3 (profils d'avant l'étape 3, paliers invalides, Coriolis actif seulement si tout est connu,
 sauvegarde sans la latitude), courbe de traînée (lecture du texte collé ou du fichier, refus avec numéro de ligne, priorité courbe > paliers > BC, sauvegarde), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
 
-`node test/e2e.mjs` (142 contrôles, Chromium via Playwright, géolocalisation et API météo simulées) : parcours des trois fonctions,
+**Terrain** (partie G de `modules.mjs`, 64 contrôles) : convention des capteurs sur des cas calculés à la main (debout vers un point cardinal, penché, paysage, roulis) et accord avec la matrice W3C (300 orientations × 4 rotations d'écran) ;
+pixel → direction → pixel (500 relevés au hasard) ; **cibles à positions connues retrouvées à ± 0.1 %** (pixels enregistrés) et **± 2 %** avec la précision d'un toucher ; effet d'un cap, d'un champ de vision ou d'une inclinaison faux ;
+étalonnage (retrouve 70° ; refuse les angles impossibles) ; lissage des capteurs ; vue de dessus et profil (géométrie, échelle, flèche du nord, échappement du HTML, palette d'impression) ;
+validation des relevés (champs hors plage, doublons, champs inconnus), sauvegarde sans position GPS, restauration (emplacement inconnu, doublons, plafonds), lien avec les cibles (relevé le plus récent).
+
+`node test/e2e.mjs` (209 contrôles, Chromium via Playwright, géolocalisation, API météo, caméra factice et capteurs d'orientation simulés) : parcours des trois fonctions,
 échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px), et l'étape 3 (feuille Coriolis avec GPS simulé,
-paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude), la courbe de traînée (saisie, note en direct, import de fichier, mêmes chiffres que G7 + BC). `SHOTS=dossier` enregistre des captures.
+paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude), la courbe de traînée (saisie, note en direct, import de fichier, mêmes chiffres que G7 + BC), et le **Terrain** (viseur, relevé avec capteurs et GPS simulés, photo en IndexedDB, placement des cibles par toucher avec zoom, étalonnage, lien avec Cibles, exports PNG décodés, sauvegarde / restauration, repli sans caméra, hors-ligne, 320 px, thèmes). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.
@@ -233,7 +261,7 @@ puis coche « J'ai mesuré la hauteur de lunette » dans le profil pour retirer 
   testée hors du téléphone (saisie manuelle possible ; bouton « ± signe » si le sens est inversé).
 * La réponse réelle d'Open-Meteo n'a pas pu être testée depuis l'environnement de développement (réseau restreint) : la requête et le
   format suivent la documentation du service et sont testés avec des réponses simulées. À vérifier une fois sur le téléphone.
-* Feuille de partage, GPS et choix de fichier : seul le comportement du navigateur de bureau a pu être vérifié (partage simulé).
+* Feuille de partage, GPS, choix de fichier, **caméra et capteurs d'orientation** : seul le comportement du navigateur de bureau a pu être vérifié (partage, caméra et capteurs simulés).
 * Le vent du modèle est indicatif ; la pression du modèle correspond à l'altitude du modèle (affichée), pas forcément à la tienne.
 * Vérifier les corrections au tir réel avant tout usage sérieux.
 
@@ -244,11 +272,13 @@ index.html  manifest.webmanifest  sw.js
 css/app.css            thèmes et mise en page
 js/ballistics.js       moteur (atmosphère, traînée G1/G7, multi-BC et courbe Mach / Cd, RK4 3D avec Coriolis, zéro, tir, dérive gyroscopique, stabilité) — sans DOM
 js/drag-tables.js      tables G1 et G7
-js/store.js            profils (dont dérive gyroscopique et paliers de BC), état (dont réglage Coriolis), sauvegarde locale, import validé d'une sauvegarde
+js/store.js            profils (dont dérive gyroscopique et paliers de BC), état (dont réglage Coriolis et relevés du Terrain), sauvegarde locale, import validé d'une sauvegarde
 js/weather.js          météo par position (Open-Meteo, vent → repère du tireur) — sans DOM
 js/reticle.js          réticule générique (point de visée, SVG) — sans DOM
-js/export.js           CSV, image PNG, livraison du fichier (partage ou téléchargement)
-js/app.js              interface (5 écrans, feuilles de saisie dont Coriolis et profil)
+js/export.js           CSV, image PNG, images du Terrain (SVG → PNG, photo annotée), livraison du fichier (partage ou téléchargement)
+js/terrain.js          Terrain : capteurs → cap / inclinaison / roulis, pixel ↔ direction, étalonnage, vue de dessus et profil (SVG) — sans DOM
+js/photos.js           photos des relevés (IndexedDB, réduction à 1600 px)
+js/app.js              interface (6 écrans, feuilles de saisie dont Coriolis, profil, viseur et relevé du Terrain)
 fonts/  icons/         IBM Plex en local (hors-ligne), icônes
 test/                  validate.mjs (moteur), modules.mjs (modules sans DOM), e2e.mjs (navigateur)
                        xcheck-data.json, xcheck-step3.json (références py_ballisticcalc 3.1.1), gen_xcheck.py (les régénère : pip install py-ballisticcalc==3.1.1)
