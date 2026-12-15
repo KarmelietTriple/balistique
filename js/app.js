@@ -4,8 +4,9 @@ import * as W from './weather.js';
 import * as RET from './reticle.js';
 import * as X from './export.js';
 import * as T from './terrain.js';
+import * as C from './compass.js';
 import * as Photos from './photos.js';
-import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, curveOf, parseCurve, curveInfo, MAX_BANDS, MIN_CURVE, MAX_CURVE, FOV_MIN, FOV_MAX, THEME_META } from './store.js';
+import { load, save, uid, esc, num, czProfile, toEngine, exportData, sanitize, reticleOf, bandsOf, coriolisOf, compassOf, curveOf, parseCurve, curveInfo, MAX_BANDS, MIN_CURVE, MAX_CURVE, FOV_MIN, FOV_MAX, THEME_META } from './store.js';
 
 const S = load();
 const $app = document.getElementById('app');
@@ -300,6 +301,8 @@ function viewPlus() {
   <div class="grp">CORRECTIONS AVANCÉES</div>
   <button class="card link" data-act="coriolis"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Coriolis</b><span class="sub">${coriolisStatus()}</span></span>${chev}</button>
   <p class="sub" style="margin:0 2px;line-height:1.4">Dérive gyroscopique et BC par vitesse : dans la fiche de chaque profil (Modifier).</p>
+  <div class="grp">BOUSSOLE</div>
+  <button class="card link" data-act="compass"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Boussole</b><span class="sub">${compassStatus()}</span></span>${chev}</button>
   <div class="grp">AFFICHAGE</div>
   <div class="card" style="display:flex;flex-direction:column;gap:12px">
     <div class="grp" style="margin:0">THÈME</div>
@@ -311,9 +314,9 @@ function viewPlus() {
   <button class="card link" data-act="backup"><span class="grow" style="display:flex;flex-direction:column;gap:2px"><b style="font-size:16px">Sauvegarde et restauration</b><span class="sub">Profils, cibles et réglages dans un fichier JSON</span></span>${chev}</button>
   <div class="grp">À PROPOS</div>
   <div class="card sub" style="line-height:1.5">
-    <b style="color:var(--tx)">Balistique v1.4 · étape 4 (sans Bluetooth)</b><br>
+    <b style="color:var(--tx)">Balistique v1.5 · étape 4 (sans Bluetooth)</b><br>
     Moteur : traînée G1/G7 (BC unique ou par vitesse) ou courbe Mach / Cd personnalisée, intégration RK4 en 3D, atmosphère complète, vent, angle de site, sensibilité de la poudre, Coriolis et dérive gyroscopique (désactivés par défaut). Validé sur tes références Strelok (vitesses à 0.2 m/s, hauteurs à 0.06 MOA) et recoupé avec une implémentation indépendante.<br>
-    Météo par position, export (PNG, CSV, sauvegarde) et réticule générique. Terrain : croquis du champ de tir depuis une photo (caméra, cap et inclinaison de l'appareil), vue de dessus, profil et photo annotée.<br>
+    Météo par position, export (PNG, CSV, sauvegarde) et réticule générique. Terrain : croquis du champ de tir depuis une photo (caméra, cap et inclinaison de l'appareil), vue de dessus, profil et photo annotée. Boussole étalonnable sur un cap connu ou sur un repère de la carte.<br>
     Tout fonctionne hors-ligne. Seule la météo « Ma position » contacte un service (Open-Meteo), avec tes coordonnées arrondies : photos et positions du Terrain restent sur l'appareil.<br>
     Pas encore inclus : Bluetooth (Kestrel). Vérifie toujours les corrections au tir réel.
   </div>
@@ -601,8 +604,9 @@ async function doExport(d) {
 
 // Sauvegarde / restauration de toutes les données (profils, cibles, réglages). La position GPS n'y est pas.
 function replaceState(next) {
+  const compass = S.compass;                                        // étalonnage de la boussole : celui de cet appareil, une sauvegarde ne le remplace pas
   for (const k of Object.keys(S)) delete S[k];
-  Object.assign(S, next); zc = { key: '', val: null }; wake();
+  Object.assign(S, next); if (compass) S.compass = compass; zc = { key: '', val: null }; wake();
   ter.open = null; ter.calib = null; [...photoUrls.keys()].forEach((k) => { URL.revokeObjectURL(photoUrls.get(k)); photoUrls.delete(k); });
   syncPhotos();                                                    // les photos des relevés qui ne sont plus là sont effacées
 }
@@ -881,44 +885,59 @@ const screenAngle = () => {
   const a = screen.orientation && typeof screen.orientation.angle === 'number' ? screen.orientation.angle : (typeof window.orientation === 'number' ? window.orientation : 0);
   return ((Math.round(a / 90) * 90) % 360 + 360) % 360;
 };
-async function captureSheet() {
-  if ($cam.open || captureSheet.busy) return;                                       // un double appui ne rouvre pas le viseur
-  captureSheet.busy = true;
+// Autorisation des capteurs d'orientation (iOS seulement : Chrome sur Android n'en demande pas).
+async function askOrientation() {
   if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
     try { await DeviceOrientationEvent.requestPermission(); } catch { /* refusé : le cap sera à saisir */ }
   }
+}
+// Lectures du capteur d'orientation → push(attitude brute { heading, pitch, roll }, sans la correction de la boussole). Renvoie la fonction d'arrêt.
+function watchOrientation(push) {
+  const h = (e) => {
+    if (e.alpha == null || e.beta == null || e.gamma == null || (e.type === 'deviceorientation' && e.absolute !== true)) return;
+    push(T.attitude({ alpha: e.alpha, beta: e.beta, gamma: e.gamma }, screenAngle()));
+  };
+  window.addEventListener('deviceorientationabsolute', h, true); window.addEventListener('deviceorientation', h, true);
+  return () => { window.removeEventListener('deviceorientationabsolute', h, true); window.removeEventListener('deviceorientation', h, true); };
+}
+// Viseur plein écran. Sans argument : nouveau relevé du Terrain (photo). Avec aim({ m, pos }) : sert à viser un repère pour étalonner la boussole
+// (pas de photo : on fixe le cap brut du capteur et la position).
+async function captureSheet(aim = null) {
+  if ($cam.open || captureSheet.busy) return;                                       // un double appui ne rouvre pas le viseur
+  captureSheet.busy = true;
+  await askOrientation();
   captureSheet.busy = false;
   const st = { stream: null, samples: [], pos: null, gpsErr: '', watch: null, busy: false };
-  $cam.innerHTML = `<div class="cam-h"><b>Nouveau relevé</b><button type="button" class="sq" id="camClose" aria-label="Fermer" style="background:#1B2630;color:#fff">${svg('M6 6l12 12M18 6L6 18')}</button></div>
-    <div class="cam-v"><video id="camVideo" autoplay playsinline muted></video>
-      <svg class="cam-x" viewBox="-50 -50 100 100" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30" stroke="#000" stroke-width="3.6"/><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30"/><circle r="1.6" fill="#fff"/></svg>
-      <p class="cam-m" role="alert"></p></div>
-    <div class="cam-f"><p class="mono" id="camInfo" role="status">Capteurs d'orientation : en attente…</p><p id="camGps" role="status"></p>
-      <p>Cadre toutes les cibles, tiens l'appareil droit et immobile, puis déclenche. La position reste sur l'appareil.</p>
+  const foot = aim
+    ? `<p>Place la croix sur le repère, tiens l'appareil immobile, puis fixe le cap.</p>
+      <button type="button" class="btn pri" id="camShoot" disabled style="min-height:56px;font-size:17px">Fixer le cap</button>`
+    : `<p>Cadre toutes les cibles, tiens l'appareil droit et immobile, puis déclenche. La position reste sur l'appareil.</p>
       <div class="row" style="gap:8px"><label class="btn grow">Photo du téléphone<input type="file" accept="image/*" capture="environment"></label><label class="btn grow">Galerie<input type="file" accept="image/*"></label></div>
-      <button type="button" class="btn pri" id="camShoot" disabled style="min-height:56px;font-size:17px">Déclencher</button></div>`;
+      <button type="button" class="btn pri" id="camShoot" disabled style="min-height:56px;font-size:17px">Déclencher</button>`;
+  $cam.innerHTML = `<div class="cam-h"><b>${aim ? 'Viser le repère' : 'Nouveau relevé'}</b><button type="button" class="sq" id="camClose" aria-label="Fermer" style="background:#1B2630;color:#fff">${svg('M6 6l12 12M18 6L6 18')}</button></div>
+    <div class="cam-v"><video id="camVideo" autoplay playsinline muted></video>
+      <svg class="cam-x" viewBox="-50 -50 100 100" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30" stroke="#000" stroke-width="3.6"/><path d="M0 -44v30M0 14v30M-44 0h30M14 0h30"/><circle r="1.6" fill="#fff" stroke="none"/></svg>
+      <p class="cam-m" role="alert"></p></div>
+    <div class="cam-f"><p class="mono" id="camInfo" role="status">Capteurs d'orientation : en attente…</p><p id="camGps" role="status"></p>${foot}</div>`;
   const q = (s) => $cam.querySelector(s), video = q('video'), msg = q('.cam-m'), info = q('#camInfo'), gpsEl = q('#camGps'), shoot = q('#camShoot');
   const close = () => { if ($cam.open) $cam.close(); };
   const draw = () => {
-    const m = T.smooth(st.samples);
-    info.textContent = m ? `Cap ${Math.round(m.heading) % 360}° ${W.compassName(m.heading)} · inclinaison ${T.signed(m.pitch)}° · roulis ${T.signed(m.roll)}°${m.spread > 2 ? ' · instable' : ''}` : info.textContent;
-    gpsEl.textContent = st.pos ? `Position : ± ${Math.round(st.pos.acc)} m` : st.gpsErr ? `Position ${st.gpsErr} : le relevé se fait sans` : 'Position : en attente…';
+    const m = T.smooth(st.samples), cal = compassOf(S);
+    if (m) {
+      const h = aim ? m.heading : C.apply(m.heading, cal.offset);                    // le relevé affiche le cap corrigé ; la visée, le cap brut du capteur
+      info.textContent = `${aim ? 'Cap du capteur' : 'Cap'} ${Math.round(h) % 360}° ${W.compassName(h)} · inclinaison ${T.signed(m.pitch)}° · roulis ${T.signed(m.roll)}°${m.spread > 2 ? ' · instable' : ''}`;
+    }
+    gpsEl.textContent = st.pos ? `Position : ± ${Math.round(st.pos.acc)} m` : st.gpsErr ? `Position ${st.gpsErr} : ${aim ? "l'étalonnage a besoin du GPS" : 'le relevé se fait sans'}` : 'Position : en attente…';
   };
-  const onOri = (e) => {
-    if (e.alpha == null || e.beta == null || e.gamma == null || (e.type === 'deviceorientation' && e.absolute !== true)) return;
-    st.samples.push(T.attitude({ alpha: e.alpha, beta: e.beta, gamma: e.gamma }, screenAngle()));
-    if (st.samples.length > 8) st.samples.shift();
-    draw();
-  };
-  window.addEventListener('deviceorientationabsolute', onOri, true); window.addEventListener('deviceorientation', onOri, true);
-  const noSensor = setTimeout(() => { if (!st.samples.length) info.textContent = "Capteurs d'orientation indisponibles : le cap sera à saisir après la photo."; }, 2000);
+  const stopOri = watchOrientation((a) => { st.samples.push(a); if (st.samples.length > 8) st.samples.shift(); draw(); });
+  const noSensor = setTimeout(() => { if (!st.samples.length) info.textContent = aim ? "Capteurs d'orientation indisponibles : impossible de fixer le cap." : "Capteurs d'orientation indisponibles : le cap sera à saisir après la photo."; }, 2000);
   if (navigator.geolocation) {
     st.watch = navigator.geolocation.watchPosition((p) => { st.pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }; draw(); },
       (e) => { st.gpsErr = e.code === 1 ? 'refusée' : 'indisponible'; draw(); }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
   } else st.gpsErr = 'indisponible';
   draw();
   $cam.addEventListener('close', () => {
-    window.removeEventListener('deviceorientationabsolute', onOri, true); window.removeEventListener('deviceorientation', onOri, true);
+    stopOri();
     clearTimeout(noSensor); if (st.watch != null) navigator.geolocation.clearWatch(st.watch);
     if (st.stream) st.stream.getTracks().forEach((t) => t.stop());
     video.srcObject = null;
@@ -931,19 +950,30 @@ async function captureSheet() {
       if (!$cam.open) { st.stream.getTracks().forEach((t) => t.stop()); return; }          // fermé pendant la demande d'autorisation
       video.srcObject = st.stream; await video.play(); shoot.disabled = false;
     } catch (e) {
-      msg.textContent = e && e.name === 'NotAllowedError' ? 'Caméra refusée. Autorise-la pour ce site dans les réglages de Chrome, ou utilise « Photo du téléphone » ci-dessous (le cap sera à saisir).'
-        : 'Caméra indisponible sur cet appareil. Utilise « Photo du téléphone » ou « Galerie » ci-dessous (le cap sera à saisir).';
+      const denied = e && e.name === 'NotAllowedError';
+      msg.textContent = aim ? `Caméra ${denied ? 'refusée' : 'indisponible'} : ferme le viseur et utilise « Sans caméra » (dos du téléphone vers le repère).`
+        : denied ? 'Caméra refusée. Autorise-la pour ce site dans les réglages de Chrome, ou utilise « Photo du téléphone » ci-dessous (le cap sera à saisir).'
+          : 'Caméra indisponible sur cet appareil. Utilise « Photo du téléphone » ou « Galerie » ci-dessous (le cap sera à saisir).';
     }
   })();
   shoot.onclick = async () => {
     if (st.busy || !video.videoWidth) return;
+    if (aim) {
+      const m = T.smooth(st.samples);
+      if (!m || m.n < 3) { msg.textContent = "Capteurs d'orientation indisponibles : impossible de fixer le cap."; return; }
+      const pos = st.pos ? { ...st.pos } : null;
+      close(); aim({ m, pos });
+      return;
+    }
     st.busy = true; shoot.disabled = true;
     try {
       const m = T.smooth(st.samples), { blob, w, h } = await Photos.shrink(video, video.videoWidth, video.videoHeight);
       const pos = st.pos ? { lat: Math.round(st.pos.lat * 1e5) / 1e5, lon: Math.round(st.pos.lon * 1e5) / 1e5, acc: Math.round(st.pos.acc) } : null;
       close();
-      if (m && m.n >= 3) createSurvey({ blob, w, h, att: m, src: 'sensors', pos, spread: m.spread });
-      else manualSheet({ blob, w, h, pos });
+      if (m && m.n >= 3) {
+        const cal = compassOf(S);                                                          // cap corrigé par l'étalonnage de la boussole (s'il y en a un)
+        createSurvey({ blob, w, h, att: cal.src ? { ...m, heading: C.apply(m.heading, cal.offset) } : m, src: 'sensors', pos, spread: m.spread, geo: cal.src === 'map' });
+      } else manualSheet({ blob, w, h, pos });
     } catch (e) { msg.textContent = 'Photo impossible : ' + (e && e.message ? e.message : 'erreur inconnue') + '.'; st.busy = false; shoot.disabled = false; }
   };
   for (const inp of $cam.querySelectorAll('input[type=file]')) {                       // repli : photo du téléphone ou de la galerie, cap saisi à la main
@@ -959,6 +989,156 @@ async function captureSheet() {
     };
   }
   $cam.showModal();
+}
+
+// ------------------------------------------------------------------ boussole (réglages) : cadran en direct + étalonnage du cap des capteurs
+function compassStatus() {
+  const c = compassOf(S);
+  if (!c.src) return "Non étalonnée : cap brut du capteur de l'appareil";
+  return `Étalonnée : ${T.signed(c.offset)}° · ${c.src === 'map' ? 'repère sur la carte (nord géographique)' : 'cap connu'} · ${new Date(c.at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}`;
+}
+async function compassSheet() {
+  await askOrientation();
+  const st = { samples: [], pos: null, gpsErr: '', watch: null, mode: 'main', fix: null, markText: '', confirm: null, note: '', timer: null, noSensor: false };
+  sheet({
+    title: 'Boussole',
+    body: '<div id="cmp" style="display:flex;flex-direction:column;gap:12px"></div>',
+    onOpen: (form) => {
+      const root = form.querySelector('#cmp'), q = (s) => root.querySelector(s), setText = (s, t) => { const e = q(s); if (e) e.textContent = t; };
+      const live = () => T.smooth(st.samples), err = (t) => { form.querySelector('.err').textContent = t || ''; };
+      const rawCard = (extra) => `<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px"><div><span class="sub">Cap du capteur (sans correction)</span><br><b id="cmpRaw" class="mono" style="font-size:28px">…</b><br><span id="cmpFix" class="sub"></span></div>${extra || ''}</div>`;
+      const markInfo = () => {
+        const text = (form.elements.mark && form.elements.mark.value) || '', mk = C.parseCoords(text);
+        if (form.elements.mark) st.markText = text;
+        if (!text.trim()) return '';
+        if (!mk) return 'Coordonnées illisibles : latitude puis longitude en degrés décimaux, par exemple 48.8584, 2.2945.';
+        let t = `Repère : ${fx(Math.abs(mk.lat), 5)}° ${mk.lat < 0 ? 'S' : 'N'}, ${fx(Math.abs(mk.lon), 5)}° ${mk.lon < 0 ? 'O' : 'E'}`;
+        const p = st.fix ? st.fix.pos : st.pos;
+        if (!p) return t + ' · position GPS en attente…';
+        const d = C.distanceTo(p, mk), e = C.bearingError(p.acc || 20, d);
+        t += ` · à ${Math.round(d)} m, cap réel ${fx(C.bearingTo(p, mk), 1)}° (± ${fx(e, 1)}°)`;
+        return e > C.MAX_ERR ? t + ` · trop proche : vise à plus de ${C.minDistance(p.acc || 20)} m` : t;
+      };
+      const tick = () => {
+        const m = live(), cal = compassOf(S);
+        if (st.mode === 'main') {
+          if (!m) { if (st.noSensor) setText('#cmpSub', "Capteurs d'orientation indisponibles sur cet appareil."); return; }
+          const h = C.apply(m.heading, cal.offset), rot = q('#dialRot');
+          if (rot) {
+            rot.setAttribute('transform', `rotate(${r1(-h)})`);
+            for (const t of rot.querySelectorAll('text')) t.setAttribute('transform', `rotate(${r1(h)} ${t.dataset.cx} ${t.dataset.cy})`);     // lettres toujours droites
+          }
+          setText('#cmpHead', `${Math.round(h) % 360}° ${W.compassName(h)}`);
+          setText('#cmpSub', `capteur ${Math.round(m.heading) % 360}°${cal.src ? ` · correction ${T.signed(cal.offset)}°` : ''}${m.spread > 2 ? ' · instable' : ''}`);
+          return;
+        }
+        const a = st.fix || m;
+        setText('#cmpRaw', a ? `${fx(a.heading, 1)}°` : st.noSensor ? 'indisponible' : '…');
+        setText('#cmpFix', st.fix ? `Fixé · dispersion ± ${fx(st.fix.spread, 1)}°` : m ? `En direct${m.spread > C.MAX_SPREAD ? ' · instable' : ''}` : '');
+        if (st.mode === 'map') {
+          setText('#cmpGps', st.pos ? `Position : ± ${Math.round(st.pos.acc)} m` : st.gpsErr ? `Position ${st.gpsErr} : l'étalonnage sur la carte a besoin du GPS` : 'Position : en attente…');
+          setText('#cmpMarkInfo', markInfo());
+        }
+      };
+      const done = (r, src) => {
+        err('');
+        if (!r.ok) { err(r.why); return; }
+        if (Math.abs(r.offset) > C.BIG_OFFSET && st.confirm !== r.offset) {
+          st.confirm = r.offset;
+          err(`Correction de ${T.signed(r.offset)}° : bien plus que la déclinaison magnétique habituelle. Vérifie le cap de référence (ou éloigne le téléphone de l'acier), puis rappuie sur « Étalonner » pour confirmer.`);
+          return;
+        }
+        S.compass = { offset: r.offset, src, at: Date.now(), err: r.err == null ? null : Math.round(r.err * 10) / 10 };
+        persist(); render();
+        st.note = `Étalonnée : correction ${T.signed(r.offset)}°${r.err != null ? ` (± ${fx(r.err, 1)}° attendu)` : ''}.${r.warn ? ' Précision limitée : refais avec un repère plus lointain.' : ''}${src === 'map' ? ' Les relevés du Terrain indiquent maintenant le nord géographique.' : ''}`;
+        main();
+      };
+      const leave = () => { clearInterval(st.timer); st.timer = null; st.fix = null; st.confirm = null; err(''); };
+      const main = () => {
+        leave(); st.mode = 'main';
+        const cal = compassOf(S);
+        root.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+            <svg viewBox="-104 -108 208 212" role="img" aria-label="Boussole" style="width:min(70vw,250px);height:auto">${C.dial()}</svg>
+            <b id="cmpHead" class="mono" style="font-size:34px">…</b><span id="cmpSub" class="sub mono" style="text-align:center;font-size:12px;line-height:1.4">Capteurs d'orientation : en attente…</span></div>
+          ${st.note ? `<p class="sub" role="status" style="margin:0;line-height:1.4;color:var(--tx)">${esc(st.note)}</p>` : ''}
+          <p class="sub" id="cmpStat" style="margin:0;line-height:1.4">${esc(compassStatus())}</p>
+          <button type="button" class="btn" id="cmpKnown" style="min-height:50px">Étalonner sur un cap connu</button>
+          <button type="button" class="btn" id="cmpMap" style="min-height:50px">Étalonner sur un repère de la carte</button>
+          ${cal.src ? '<button type="button" class="btn" id="cmpReset" style="min-height:48px">Remettre à zéro</button>' : ''}
+          <p class="sub" style="margin:0;line-height:1.4">Le cap sert au Terrain. S'il dérive ou saute, éloigne le téléphone de l'acier, de l'arme et des aimants, et dessine quelques « 8 » en l'air pour recaler le capteur avant d'étalonner.</p>`;
+        st.note = '';
+        q('#cmpKnown').onclick = known; q('#cmpMap').onclick = map;
+        if (q('#cmpReset')) q('#cmpReset').onclick = () => { S.compass = { offset: 0, src: '', at: 0, err: null }; persist(); render(); st.note = 'Étalonnage supprimé : cap brut du capteur.'; main(); };
+        tick();
+      };
+      const known = () => {
+        leave(); st.mode = 'known';
+        root.innerHTML = `<p class="sub" style="margin:0;line-height:1.4">Pose le téléphone à plat et immobile (ou tiens-le comme pour viser), loin de l'acier. Lis le cap sur la boussole d'une autre appli, ou vers une direction dont tu connais le cap. Fixe le cap du capteur, puis saisis le cap de référence.</p>
+          ${rawCard('<button type="button" class="btn sm" id="cmpFixBtn">Fixer</button>')}
+          ${fld('Cap de référence', 'ref', '', { unit: '°', hint: 'Depuis le nord : 0 = nord, 90 = est, 180 = sud, 270 = ouest.' })}
+          <button type="button" class="btn pri" id="cmpGo" style="min-height:52px">Étalonner</button>
+          <button type="button" class="btn" id="cmpBack">Retour</button>`;
+        q('#cmpBack').onclick = main;
+        q('#cmpFixBtn').onclick = () => {
+          const m = live();
+          if (st.fix) { st.fix = null; q('#cmpFixBtn').textContent = 'Fixer'; } else if (m) { st.fix = { heading: m.heading, spread: m.spread }; q('#cmpFixBtn').textContent = 'Libérer'; }
+          tick();
+        };
+        q('#cmpGo').onclick = () => {
+          const m = live(), a = st.fix || m;
+          if (a && a.spread > C.MAX_SPREAD) { err(`Le capteur bouge (± ${fx(a.spread, 1)}°) : tiens le téléphone immobile.`); return; }
+          done(C.calibrateKnown({ measured: a ? a.heading : NaN, reference: num(form.elements.ref.value) }), 'known');
+        };
+        tick();
+      };
+      const map = () => {
+        leave(); st.mode = 'map';
+        if (st.watch == null && navigator.geolocation) st.watch = navigator.geolocation.watchPosition((p) => { st.pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }; tick(); },
+          (e) => { st.gpsErr = e.code === 1 ? 'refusée' : 'indisponible'; tick(); }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+        else if (!navigator.geolocation) st.gpsErr = 'indisponible';
+        root.innerHTML = `<p class="sub" style="margin:0;line-height:1.4">Choisis sur une carte (Plans, Google Maps, OsmAnd…) un repère net à <b style="color:var(--tx)">plus de 300 m</b> : clocher, pylône, angle de bâtiment. Appuie longuement dessus, copie ses coordonnées et colle-les ici. Puis vise-le. Le cap vers le repère est celui du nord géographique : la correction tient donc aussi compte de la déclinaison magnétique du lieu.</p>
+          ${fld('Coordonnées du repère', 'mark', st.markText, { mode: 'text', hint: 'Degrés décimaux : latitude puis longitude, par exemple 48.8584, 2.2945' })}
+          <p class="sub mono" id="cmpMarkInfo" role="status" style="margin:0;font-size:12px;line-height:1.5"></p>
+          <p class="sub" id="cmpGps" role="status" style="margin:0"></p>
+          ${rawCard()}
+          <div class="row" style="gap:8px"><button type="button" class="btn grow" id="cmpAim">Viser avec la caméra</button><button type="button" class="btn grow" id="cmpNoCam">Sans caméra</button></div>
+          <p class="sub" style="margin:0;line-height:1.4">« Sans caméra » : dos du téléphone face au repère, immobile ; le cap est fixé après 3 secondes (précision moindre).</p>
+          <button type="button" class="btn pri" id="cmpGo" style="min-height:52px">Étalonner</button>
+          <button type="button" class="btn" id="cmpBack">Retour</button>`;
+        q('#cmpBack').onclick = main;
+        form.elements.mark.addEventListener('input', () => { st.confirm = null; tick(); });
+        const fixed = (a, pos) => { st.fix = { heading: a.heading, spread: a.spread, pos }; st.confirm = null; err(a.spread > C.MAX_SPREAD ? `Le capteur bougeait pendant la visée (± ${fx(a.spread, 1)}°) : recommence, appareil immobile.` : ''); tick(); };
+        q('#cmpAim').onclick = () => captureSheet(({ m, pos }) => fixed({ heading: m.heading, spread: m.spread }, pos));
+        q('#cmpNoCam').onclick = () => {
+          const b = q('#cmpNoCam'); let n = 3; clearInterval(st.timer);
+          b.disabled = true; b.textContent = String(n);
+          st.timer = setInterval(() => {
+            if (--n > 0) { b.textContent = String(n); return; }
+            clearInterval(st.timer); st.timer = null; b.disabled = false; b.textContent = 'Sans caméra';
+            const m = live();
+            if (!m || m.n < 3) { err("Capteurs d'orientation indisponibles : impossible de fixer le cap."); return; }
+            fixed({ heading: m.heading, spread: m.spread }, st.pos ? { ...st.pos } : null);
+          }, 1000);
+        };
+        q('#cmpGo').onclick = () => {
+          if (!st.fix) { err("Vise d'abord le repère : « Viser avec la caméra » ou « Sans caméra »."); return; }
+          if (st.fix.spread > C.MAX_SPREAD) { err(`Le capteur bougeait pendant la visée (± ${fx(st.fix.spread, 1)}°) : vise à nouveau, appareil immobile.`); return; }
+          const mk = C.parseCoords(form.elements.mark.value);
+          if (!mk) { err('Coordonnées du repère illisibles : latitude puis longitude en degrés décimaux.'); return; }
+          done(C.calibrateFromMap({ measured: st.fix.heading, pos: st.fix.pos, mark: mk }), 'map');
+        };
+        tick();
+      };
+      // cap de boussole calculé pour chaque lecture (à plat, l'axe de la caméra pointe vers le sol : son cap serait indéterminé) ; pas de roulis ici
+      const stopOri = watchOrientation((att) => { st.samples.push({ heading: C.compassHeading(att), pitch: att.pitch, roll: 0 }); if (st.samples.length > 8) st.samples.shift(); tick(); });
+      const t0 = setTimeout(() => { if (!st.samples.length) { st.noSensor = true; tick(); } }, 2000);
+      main();
+      return () => {
+        stopOri(); clearTimeout(t0); clearInterval(st.timer);
+        if (st.watch != null && navigator.geolocation) navigator.geolocation.clearWatch(st.watch);
+      };
+    }
+  });
 }
 
 function manualSheet(d) {
@@ -977,13 +1157,13 @@ function manualSheet(d) {
   });
 }
 
-async function createSurvey({ blob, w, h, att, src, pos, spread = 0 }) {
+async function createSurvey({ blob, w, h, att, src, pos, spread = 0, geo = false }) {
   const id = uid(), now = Date.now();
   try { await Photos.put(id, blob); }
   catch (e) { sheet({ title: 'Relevé impossible', body: `<p class="sub" style="margin:0;line-height:1.4">La photo n'a pas pu être enregistrée sur cet appareil (${esc(e && e.message ? e.message : 'stockage indisponible')}). Libère de la place ou autorise le stockage, puis recommence.</p>` }); return; }
   photoIds.add(id);
   const sv = { id, at: now, name: `Relevé de ${new Date(now).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, folderId: S.folderId, spotId: S.spotId, w, h, fov: S.terrain.fov,
-    heading: r2(att.heading), pitch: r2(att.pitch), roll: r2(att.roll), src, pos: pos || null, marks: [] };
+    heading: r2(att.heading), pitch: r2(att.pitch), roll: r2(att.roll), src, pos: pos || null, ...(geo ? { geo: true } : {}), marks: [] };
   S.surveys.push(sv);
   tab = 'terrain'; ter.open = id; ter.zoom = 1; ter.calib = null; ter.pick = nextToPlace(sv, null);
   ter.note = src === 'manual' ? 'Cap saisi à la main : croquis approximatif.' : spread > 3 ? `L'appareil bougeait au déclenchement (± ${fx(spread, 1)}°) : vérifie le cap et le site, ou refais le relevé.` : '';
@@ -997,7 +1177,7 @@ function surveySheet(sv) {
     body: `${fld('Nom', 'name', sv.name, { mode: 'text' })}
       <div class="two">${fld('Cap', 'heading', r1(sv.heading), { unit: '°' })}${fld('Inclinaison', 'pitch', r1(sv.pitch), { unit: '°' })}</div>
       <div class="two">${fld('Roulis', 'roll', r1(sv.roll), { unit: '°' })}${fld('Champ de vision', 'fov', r1(sv.fov), { unit: '°', hint: '20 à 120.' })}</div>
-      <p class="sub" style="margin:0;line-height:1.4">Cap, inclinaison et roulis viennent des capteurs au moment de la photo : corrige-les si la boussole était perturbée. Cap : depuis le nord magnétique (0 = nord, 90 = est). Roulis : positif si le côté droit de l'image est plus haut. Champ de vision : celui du grand côté de la photo (à étalonner avec le bouton du relevé).</p>`,
+      <p class="sub" style="margin:0;line-height:1.4">Cap, inclinaison et roulis viennent des capteurs au moment de la photo : corrige-les si la boussole était perturbée. Cap : depuis le nord ${sv.geo ? 'géographique (boussole étalonnée sur une carte)' : 'magnétique'} (0 = nord, 90 = est). Roulis : positif si le côté droit de l'image est plus haut. Champ de vision : celui du grand côté de la photo (à étalonner avec le bouton du relevé).</p>`,
     foot: `<button type="button" class="btn" data-act="delSurvey" data-id="${sv.id}" style="color:var(--err)">Supprimer</button>`,
     onSubmit: (fd) => {
       const name = String(fd.get('name')).trim(), hd = num(fd.get('heading')), pt = num(fd.get('pitch')), ro = num(fd.get('roll')), fv = num(fd.get('fov'));
@@ -1050,7 +1230,7 @@ function surveyExportSheet() {
   const row = (kind, title, hint) => `<div class="card" style="display:flex;flex-direction:column;gap:10px"><div><b>${title}</b><br><span class="sub">${hint}</span></div><div class="row" style="gap:8px">${shareBtns('doSurveyExport', `data-kind="${kind}"`)}</div></div>`;
   sheet({
     title: 'Exporter le croquis',
-    body: row('top', 'Vue de dessus (PNG)', 'Tireur en bas, arcs de distance, nord magnétique. Fond blanc.') + row('profile', 'Profil en hauteur (PNG)', 'Distance horizontale et hauteur relative, échelle verticale indiquée. Fond blanc.')
+    body: row('top', 'Vue de dessus (PNG)', `Tireur en bas, arcs de distance, nord ${(surveyOf(ter.open) || {}).geo ? 'géographique' : 'magnétique'}. Fond blanc.`) + row('profile', 'Profil en hauteur (PNG)', 'Distance horizontale et hauteur relative, échelle verticale indiquée. Fond blanc.')
       + row('photo', 'Photo annotée (PNG)', 'La photo avec le nom, la distance, le site et le dénivelé de chaque cible.') + '<p class="sub" id="exst" role="status" style="margin:0;line-height:1.4"></p>'
   });
 }
@@ -1059,7 +1239,7 @@ async function doSurveyExport(d) {
   if (!sv) return;
   const pts = T.points(sv, targetsOf(sv)), base = `terrain-${X.slug(sv.name)}-${X.stamp()}`;
   const warn = `Croquis indicatif : cap ± 5–10°, site ± 1° · ${dateFr()}`;
-  const notes = (kind) => [kind === 'top' ? `Champ de vision : ${fx(sv.fov, 0)}° · la flèche N est le nord magnétique` : `Cap ${T.bearing(sv.heading)} · hauteurs relatives à l'appareil photo`, warn];
+  const notes = (kind) => [kind === 'top' ? `Champ de vision : ${fx(sv.fov, 0)}° · la flèche N est le nord ${sv.geo ? 'géographique' : 'magnétique'}` : `Cap ${T.bearing(sv.heading)} · hauteurs relatives à l'appareil photo`, warn];
   try {
     if (!pts.length) throw new Error("place d'abord au moins une cible");
     let blob, name;
@@ -1083,7 +1263,7 @@ const A = {
   dist: (d) => { S.dist = Math.min(2000, Math.max(5, S.dist + Number(d.d))); },
   setDist: (d) => { S.dist = Number(d.v); },
   distEdit: distSheet, wind: windSheet, site: siteSheet, range: rangeSheet, cols: colsSheet,
-  reticle: reticleSheet, coriolis: coriolisSheet, exportSheet, doExport, backup: backupSheet, doBackup,
+  reticle: reticleSheet, coriolis: coriolisSheet, compass: compassSheet, exportSheet, doExport, backup: backupSheet, doBackup,
   src: (d) => {
     if (d.v === 'manual') { S.weather.src = 'manual'; wx.err = ''; wx.note = ''; }
     else if (S.weather.src !== 'gps') refreshWx();

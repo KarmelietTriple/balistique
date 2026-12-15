@@ -5,7 +5,7 @@
 // Position de la cible = distance × direction : distance horizontale D·cos(site), dénivelé D·sin(site).
 //
 // Repère monde : x = est, y = nord, z = haut. Angles en degrés. Cap = azimut du centre de l'image (depuis le nord, sens horaire,
-// nord magnétique : c'est celui de la boussole du téléphone). Inclinaison = site du centre de l'image (+ vers le haut).
+// nord magnétique : c'est celui de la boussole du téléphone, sauf si elle a été étalonnée sur une carte : sv.geo, nord géographique). Inclinaison = site du centre de l'image (+ vers le haut).
 // Roulis = angle dont le côté droit de l'image est plus haut que le gauche (+ si plus haut).
 import { esc, FOV_DEFAULT, FOV_MIN, FOV_MAX } from './store.js';
 import { compassName } from './weather.js';
@@ -194,7 +194,7 @@ export function topView(sv, pts, { pal = PAL_SCREEN, title = '', notes = [] } = 
   const nx = -Math.sin(H), ny = -Math.cos(H), ox = 40, oy = 46;                  // nord magnétique : sa direction dans la vue
   ln(ox - 14 * nx, oy - 14 * ny, ox + 14 * nx, oy + 14 * ny, pal.fg, 2);
   o.push(`<path d="M${n2(ox + 16 * nx)} ${n2(oy + 16 * ny)} l${n2(-8 * nx + 4 * ny)} ${n2(-8 * ny - 4 * nx)} l${n2(-8 * ny)} ${n2(8 * nx)} z" fill="${pal.fg}"/>`,
-    label(ox + 27 * nx, oy + 27 * ny + 4, 'N', 12, pal.fg, pal, 'text-anchor="middle" font-weight="600"'), label(12, 11, 'nord magnétique', 9.5, pal.mu, pal));
+    label(ox + 27 * nx, oy + 27 * ny + 4, 'N', 12, pal.fg, pal, 'text-anchor="middle" font-weight="600"'), label(12, 11, sv.geo ? 'nord géographique' : 'nord magnétique', 9.5, pal.mu, pal));
   o.push(label(12, VH - 8, `Cap de la photo ${bearing(sv.heading)}`, 10.5, pal.mu, pal));
   const far = pts.length ? `, la plus lointaine à ${n2(Math.max(...pts.map((p) => p.dist)))} m` : '';
   return wrap(VW, VH, o.join(''), { pal, title, notes, aria: `Vue de dessus : ${pts.length} cible(s)${far}, cap de la photo ${Math.round(sv.heading)}°`,

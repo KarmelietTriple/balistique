@@ -3,6 +3,7 @@
 //   X. export CSV                                      S. sauvegarde / restauration
 //   E. étape 3 : réglages (dérive gyroscopique, paliers de BC, Coriolis) et leur sauvegarde
 //   G. étape 4 : Terrain (géométrie pixel → direction, étalonnage, relevés, dessins SVG, sauvegarde des relevés)
+//   H. boussole des réglages (cap, repère de la carte, étalonnage, sauvegarde)
 //   P. cohérence du service worker (fichiers en cache)
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import * as B from '../js/ballistics.js';
@@ -10,7 +11,8 @@ import * as W from '../js/weather.js';
 import * as R from '../js/reticle.js';
 import * as X from '../js/export.js';
 import * as T from '../js/terrain.js';
-import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, toEngine, checkBands, parseCurve, checkCurve, curveOf, curveInfo, checkSurvey, MAX_SURVEYS, MIN_CURVE, MAX_CURVE, THEMES, THEME_META } from '../js/store.js';
+import * as C from '../js/compass.js';
+import { defaults, czProfile, exportData, sanitize, reticleOf, bandsOf, coriolisOf, compassOf, toEngine, checkBands, parseCurve, checkCurve, curveOf, curveInfo, checkSurvey, MAX_SURVEYS, MIN_CURVE, MAX_CURVE, THEMES, THEME_META } from '../js/store.js';
 
 let fails = 0, total = 0;
 const check = (ok, label, detail = '') => {
@@ -490,6 +492,95 @@ const rng = (a) => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^
   const s1 = back.surveys[0], s2 = { ...s1, id: 's2', at: s1.at + 1000, pitch: 8 }, sid = back.spotId;
   const a1 = T.sketchSite([s1], sid, t1.id), a2 = T.sketchSite([s1, s2], sid, t1.id);
   check(a1 && near(a1.site, 0, 1e-6) && a2 && a2.survey.id === 's2' && near(a2.site, 8, 1e-6) && T.sketchSite([s1], sid, 'autre') === null && T.sketchSite([s1], 'autre-emplacement', t1.id) === null, 'lien avec les cibles : le relevé le plus récent qui place la cible donne son angle de site ; sinon null', `${a2 && a2.site.toFixed(2)}°`);
+}
+
+// ------------------------------------------------------------------ H. Boussole (réglages)
+console.log('\nH. Boussole (réglages) : cap, repère de la carte, étalonnage');
+{
+  const rnd = rng(77), RAD = Math.PI / 180, DEG = 180 / Math.PI;
+  // ---- cap de la boussole, à plat comme debout
+  const hd = (ori, ang = 0) => C.compassHeading(T.attitude(ori, ang));
+  check(near(hd({ alpha: 270, beta: 0, gamma: 0 }), 90, 1e-6) && near(hd({ alpha: 90, beta: 0, gamma: 0 }), 270, 1e-6) && near(hd({ alpha: 0, beta: 0, gamma: 0 }), 0, 1e-6) && near(hd({ alpha: 180, beta: 0, gamma: 0 }), 180, 1e-6),
+    'téléphone à plat, haut de l\'écran vers l\'est / l\'ouest / le nord / le sud : 90° / 270° / 0° / 180°', [270, 90, 0, 180].map((a) => hd({ alpha: a, beta: 0, gamma: 0 }).toFixed(1)).join(', '));
+  check(near(hd({ alpha: 270, beta: 90, gamma: 0 }), 90, 1e-6) && near(hd({ alpha: 90, beta: 90, gamma: 0 }), 270, 1e-6), 'debout, caméra vers l\'est / l\'ouest : 90° / 270° (comme le cap du Terrain)');
+  let worst = 0;
+  for (const a of [0, 37, 123, 200, 270, 359]) for (const b of [0, 10, 30, 40, 49, 51, 60, 80, 90, 100, 120, 140, 150]) worst = Math.max(worst, Math.abs(((hd({ alpha: a, beta: b, gamma: 0 }) - (360 - a) + 540) % 360 + 360) % 360 - 180));
+  check(worst < 1e-6, 'même cap quelle que soit la posture (de à plat à debout puis penché en arrière) : l\'étalonnage vaut pour toutes', `écart max ${worst.toExponential(1)}°`);
+  let w2 = 0, k2 = 0;
+  for (let i = 0; i < 300; i++) {
+    const o = { alpha: rnd() * 360, beta: 55 + rnd() * 70, gamma: rnd() * 20 - 10 }, at = T.attitude(o, 0);
+    if (Math.abs(at.pitch) > 45) continue;
+    k2++; w2 = Math.max(w2, Math.abs(((C.compassHeading(at) - at.heading + 540) % 360 + 360) % 360 - 180));
+  }
+  check(k2 > 100 && w2 < 1e-9, 'à peu près horizontal : le cap de la boussole est celui de la caméra (cap du relevé)', `${k2} cas, écart ${w2.toExponential(1)}°`);
+  check(C.apply(358, 4) === 2 && near(C.apply(10, -20), 350) && near(C.apply(90, 0), 90), 'correction ajoutée au cap, ramenée entre 0° et 360°');
+  check(near(C.offsetFrom(84, 87.3), 3.3) && near(C.offsetFrom(358, 2), 4) && near(C.offsetFrom(2, 358), -4) && near(C.offsetFrom(0, 180), 180) && near(C.offsetFrom(10, 10), 0), 'correction = référence − capteur, par le plus court chemin (358° → 2° = +4°)');
+
+  // ---- coordonnées copiées d'une appli de cartes
+  const ok = (s, la, lo) => { const c = C.parseCoords(s); return c && near(c.lat, la, 1e-9) && near(c.lon, lo, 1e-9); };
+  check(ok('48.8584, 2.2945', 48.8584, 2.2945) && ok('48.8584,2.2945', 48.8584, 2.2945) && ok('48,8584 2,2945', 48.8584, 2.2945) && ok('geo:48.8584,2.2945', 48.8584, 2.2945) && ok('  48.858400,  2.294500 ', 48.8584, 2.2945),
+    'coordonnées lues : virgule ou point décimal, avec ou sans espace, adresse « geo: »');
+  check(ok('48.8584° N, 2.2945° E', 48.8584, 2.2945) && ok('45.5 S 170.25 W', -45.5, -170.25) && ok('33.86 S, 151.21 E', -33.86, 151.21) && ok('2.2945 E 48.8584 N', 48.8584, 2.2945) && ok('−33.86, 151.21', -33.86, 151.21) && ok('48.8584 N 2.2945 O', 48.8584, -2.2945),
+    'hémisphères N / S / E / O (W), ordre inversé si les lettres l\'indiquent, signe moins typographique');
+  const junk = ['', '   ', '48.8584', 'abc', '100, 2', '48, 200', '-91, 0', '48.1, 2.2, 17', '12m', '48.8584m 2.29', '48°51\'30"N 2°17\'40"E', 'N 48.8584 E 2.2945', '48.8584 E 2.2945 E', '48.8584 N 2.2945 N', 'x'.repeat(500), null, undefined];
+  const wrong = junk.filter((s) => C.parseCoords(s) !== null);
+  check(wrong.length === 0, 'texte illisible, un seul nombre, hors plage, trop de nombres, minutes-secondes, lettres incohérentes : refusé (on ne devine pas)', wrong.map((x) => JSON.stringify(x)).join(' '));
+
+  // ---- cap et distance vers un repère : recoupés par un calcul vectoriel indépendant
+  const R_E = 6371008.8, ecef = (p) => { const f = p.lat * RAD, l = p.lon * RAD; return [R_E * Math.cos(f) * Math.cos(l), R_E * Math.cos(f) * Math.sin(l), R_E * Math.sin(f)]; };
+  let wb = 0, wd = 0, wr = 0;
+  for (let i = 0; i < 300; i++) {
+    const a = { lat: rnd() * 150 - 75, lon: rnd() * 360 - 180 }, th = rnd() * 360, d = 100 + rnd() * 20000, b = C.destination(a, th, d);
+    const A = ecef(a), Bp = ecef(b), v = [Bp[0] - A[0], Bp[1] - A[1], Bp[2] - A[2]], f = a.lat * RAD, l = a.lon * RAD;
+    const east = [-Math.sin(l), Math.cos(l), 0], north = [-Math.sin(f) * Math.cos(l), -Math.sin(f) * Math.sin(l), Math.cos(f)];
+    const bv = ((Math.atan2(v[0] * east[0] + v[1] * east[1], v[0] * north[0] + v[1] * north[1] + v[2] * north[2]) * DEG) % 360 + 360) % 360, chord = Math.hypot(...v);
+    wb = Math.max(wb, Math.abs(((C.bearingTo(a, b) - bv + 540) % 360 + 360) % 360 - 180));
+    wd = Math.max(wd, Math.abs(C.distanceTo(a, b) - 2 * R_E * Math.asin(chord / 2 / R_E)));
+    wr = Math.max(wr, Math.abs(((C.bearingTo(a, b) - th + 540) % 360 + 360) % 360 - 180), Math.abs(C.distanceTo(a, b) - d) / 1e3);
+  }
+  check(wb < 0.01, 'cap vers un repère (grand cercle) : identique à un calcul vectoriel indépendant (300 couples, jusqu\'à 20 km)', `écart max ${wb.toExponential(1)}°`);
+  check(wd < 1e-3, 'distance : identique à la corde de la sphère (300 couples)', `écart max ${wd.toExponential(1)} m`);
+  check(wr < 1e-6, 'point d\'arrivée → on retrouve le cap et la distance de départ', `écart ${wr.toExponential(1)}`);
+  check(near(C.bearingTo({ lat: 48, lon: 2 }, { lat: 49, lon: 2 }), 0, 1e-9) && near(C.bearingTo({ lat: 48, lon: 2 }, { lat: 47, lon: 2 }), 180, 1e-9) && near(C.bearingTo({ lat: 0, lon: 0 }, { lat: 0, lon: 1 }), 90, 1e-9) && near(C.bearingTo({ lat: 0, lon: 1 }, { lat: 0, lon: 0 }), 270, 1e-9)
+    && near(C.distanceTo({ lat: 0, lon: 0 }, { lat: 1, lon: 0 }), 111195, 5), 'cas évidents : nord 0°, sud 180°, est 90°, ouest 270°, 1° de latitude = 111.2 km');
+  check(C.bearingError(5, 412) > 1.4 && C.bearingError(5, 412) < 1.7 && C.bearingError(5, 100) > 6 && near(C.bearingError(0, 1000, 0), 0) && C.minDistance(5) === 130 && C.bearingError(5, C.minDistance(5)) <= C.MAX_ERR, 'erreur attendue sur le cap = atan(√(GPS² + repère²) / distance), distance minimale pour ≤ 5°', `${C.bearingError(5, 412).toFixed(2)}° à 412 m, minimum ${C.minDistance(5)} m`);
+
+  // ---- étalonnage
+  const k = C.calibrateKnown({ measured: 84.1, reference: 87 });
+  check(k.ok && near(k.offset, 2.9) && C.calibrateKnown({ measured: 359, reference: 1 }).offset === 2 && C.calibrateKnown({ measured: 1, reference: 360 }).offset === -1, 'cap connu : correction = référence − capteur (359° → 1° = +2° ; 360° = 0°)');
+  const badK = [{ measured: NaN, reference: 10 }, { measured: 10, reference: NaN }, { measured: 10, reference: -1 }, { measured: 10, reference: 361 }];
+  check(badK.every((x) => !C.calibrateKnown(x).ok && C.calibrateKnown(x).why.length > 10), 'cap connu : capteur muet, référence absente ou hors de 0°–360° → refusé avec un message');
+  const pos = { lat: 48.85, lon: 2.35, acc: 5 }, mk = C.destination(pos, 87.3, 412);
+  const m1 = C.calibrateFromMap({ measured: 84.1, pos, mark: mk });
+  check(m1.ok && near(m1.offset, 3.2, 0.051) && near(m1.bearing, 87.3, 1e-4) && near(m1.dist, 412, 0.01) && m1.err > 1.4 && m1.err < 1.7 && !m1.warn, 'repère à 412 m, capteur à 84.1° pour un cap réel de 87.3° : correction +3.2° (± 1.5° attendu)', `${m1.offset}° ± ${m1.err.toFixed(2)}°`);
+  const m2 = C.calibrateFromMap({ measured: 84.1, pos, mark: C.destination(pos, 87.3, 150) }), m3 = C.calibrateFromMap({ measured: 84.1, pos, mark: C.destination(pos, 87.3, 100) });
+  check(m2.ok && m2.warn && !m3.ok && /130 m/.test(m3.why) && !C.calibrateFromMap({ measured: 84, pos, mark: C.destination(pos, 0, 10) }).ok, 'repère à 150 m : accepté avec avertissement ; à 100 m (GPS ± 5 m) : refusé, « plus de 130 m » ; à 10 m : refusé');
+  check(!C.calibrateFromMap({ measured: 84, pos: null, mark: mk }).ok && !C.calibrateFromMap({ measured: NaN, pos, mark: mk }).ok && !C.calibrateFromMap({ measured: 84, pos, mark: null }).ok && C.calibrateFromMap({ measured: 84, pos: { lat: 48.85, lon: 2.35 }, mark: mk }).ok, 'sans position, sans cap ou sans repère : refusé ; précision GPS inconnue : supposée ± 20 m');
+  let wo = 0, wa = 0, cnt = 0;
+  for (let i = 0; i < 300; i++) {
+    const b = rnd() * 40 - 20, th = rnd() * 360, p = { lat: rnd() * 120 - 60, lon: rnd() * 360 - 180, acc: 3 + rnd() * 10 }, d = 300 + rnd() * 3000, r = C.calibrateFromMap({ measured: ((th - b) % 360 + 360) % 360, pos: p, mark: C.destination(p, th, d) });
+    if (!r.ok) continue; cnt++;
+    wo = Math.max(wo, Math.abs(r.offset - b)); wa = Math.max(wa, Math.abs(((C.apply(((th - b) % 360 + 360) % 360, r.offset) - th + 540) % 360 + 360) % 360 - 180));
+  }
+  check(cnt === 300 && wo <= 0.051 && wa <= 0.051, 'capteur faussé de ± 20° : la correction retrouvée annule le biais (300 tirages, repères de 300 m à 3.3 km, arrondie à 0.1°)', `écart max ${wo.toFixed(3)}°, cap corrigé à ${wa.toFixed(3)}°`);
+  check(C.BIG_OFFSET === 20 && C.MAX_SPREAD === 3, 'seuils : confirmation au-delà de 20°, capteur « instable » au-delà de 3°');
+
+  // ---- cadran
+  const dl = C.dial();
+  check((dl.match(/<line /g) || []).length === 36 && ['>N<', '>E<', '>S<', '>O<'].every((t) => dl.includes(t)) && (dl.match(/data-cx=/g) || []).length === 4 && dl.includes('id="dialRot"') && !/#[0-9a-f]{3,6}/i.test(dl) && dl.includes('var(--tx)'), 'cadran : 36 graduations, N E S O, groupe à tourner, couleurs du thème (variables CSS)');
+
+  // ---- état, sauvegarde et relevés
+  const st = defaults();
+  check(JSON.stringify(compassOf(st)) === '{"offset":0,"src":"","at":0,"err":null}' && st.compass.src === '', 'état par défaut : boussole non étalonnée');
+  st.compass = { offset: -4.2, src: 'map', at: 1.7e12, err: 1.3 };
+  const bk = JSON.parse(JSON.stringify(exportData(st))), back = sanitize(bk);
+  check(!('compass' in bk.data) && !JSON.stringify(bk).includes('-4.2') && back.compass.src === '' && compassOf(back).offset === 0, 'sauvegarde : l\'étalonnage n\'y est pas (il est propre à l\'appareil) ; restauration : boussole non étalonnée par défaut');
+  const bad = [{ offset: 'x', src: 'map' }, { offset: 200, src: 'map' }, { offset: NaN, src: 'known' }, { offset: 3, src: 'autre' }, { offset: 3 }, null, 'x', { offset: 3, src: 'map', at: 'hier', err: 'x' }];
+  check(bad.slice(0, 7).every((c) => compassOf({ compass: c }).src === '' && compassOf({ compass: c }).offset === 0) && compassOf({ compass: bad[7] }).at === 0 && compassOf({ compass: bad[7] }).err === null && compassOf({ compass: bad[7] }).offset === 3 && compassOf(undefined).src === '', 'état local abîmé (texte, hors plage, source inconnue) : retour à « non étalonnée » ; date ou précision invalides ignorées');
+  const sv = (o = {}) => ({ id: 's1', at: 1.7e12, name: 'R', folderId: 'F', spotId: 'P', w: 1600, h: 1200, fov: 66, heading: 87.4, pitch: 1.2, roll: -0.5, src: 'sensors', pos: null, marks: [], ...o });
+  check(checkSurvey(sv({ geo: true })).geo === true && !('geo' in checkSurvey(sv())) && !('geo' in checkSurvey(sv({ geo: false }))) && !('geo' in checkSurvey(sv({ geo: 'oui' }))) && !('geo' in checkSurvey(sv({ geo: 1 }))), 'relevé : « nord géographique » conservé seulement s\'il vaut vrai');
+  const pt = [{ id: 't1', name: 'Gong', dist: 100, east: 10, north: 99, h: 0, az: 90, el: 0, ground: 100 }], svv = { w: 1600, h: 1200, fov: 66, heading: 80, pitch: 0, roll: 0, marks: [] };
+  check(T.topView(svv, pt).includes('nord magnétique') && !T.topView(svv, pt).includes('géographique') && T.topView({ ...svv, geo: true }, pt).includes('nord géographique') && !T.topView({ ...svv, geo: true }, pt).includes('nord magnétique'), 'vue de dessus : « nord magnétique », ou « nord géographique » si la boussole était étalonnée sur une carte');
 }
 
 // ------------------------------------------------------------------ P. service worker

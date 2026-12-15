@@ -146,7 +146,7 @@ la distance horizontale est D·cos(site). On déplace une cible en la replaçant
   Deux points distants de moins de 15 % du grand côté sont refusés (trop imprécis), un angle impossible aussi (champ hors de 20°–120°) : rien n'est deviné.
 
 **Sorties** (bouton « Exporter » du relevé : PNG par `deliver()`, Partager ou Télécharger, comme le tableau).
-* **Vue de dessus** : tireur en bas, cap de la photo vers le haut, arcs de distance « ronds » (1, 2 ou 5 × 10^k m), champ de la photo en pointillés, **flèche du nord magnétique** (le cap vient de la boussole du téléphone).
+* **Vue de dessus** : tireur en bas, cap de la photo vers le haut, arcs de distance « ronds » (1, 2 ou 5 × 10^k m), champ de la photo en pointillés, **flèche du nord** : magnétique (le cap vient de la boussole du téléphone) ou géographique si la boussole a été étalonnée sur une carte (voir « Boussole »).
 * **Profil** : distance horizontale en abscisse, hauteur relative à l'appareil photo en ordonnée ; **échelle verticale exagérée** (×1 à ×100 selon le relief) toujours indiquée en toutes lettres.
 * **Photo annotée** : la photo avec un repère et une étiquette (nom, distance, site, dénivelé) par cible, et un bandeau blanc.
 * Vue de dessus et profil exportés sont sur **fond blanc** (imprimables) ; à l'écran ils suivent le thème. Ils sont dessinés en SVG puis rendus en PNG avec les polices génériques du téléphone.
@@ -176,6 +176,22 @@ Suffisant pour un croquis, pas pour remplacer la mesure d'angle de site faite po
   cas calculés à la main, mais **à vérifier au premier relevé** : viser un repère dont le cap est connu (boussole), lever l'appareil (le site doit être positif) et l'incliner vers la droite (le roulis est positif si le côté droit de l'image monte).
 * Le champ de vision réel dépend de l'objectif choisi par Chrome : d'où l'étalonnage, à refaire si l'on change de téléphone.
 * La barre de 6 onglets a été vérifiée jusqu'à 320 px de large (libellés resserrés sous 380 px) ; à confirmer sur le téléphone.
+
+## Boussole (Plus → Boussole) — ce qui a été fait
+
+Le cap du Terrain vient du capteur d'orientation du téléphone, qui peut être faux de quelques degrés. Une **correction unique** (ajoutée au cap du capteur) le recale sur une référence.
+
+* **Cadran en direct** : rose des vents (lettres toujours droites), cap, cap brut du capteur et correction appliquée, « instable » si les lectures varient de plus de 2°. Le cap est celui de l'axe de la caméra quand l'appareil est à peu près à l'horizontale (comme dans le Terrain),
+  et celui du haut de l'écran quand il est à plat (comme une appli boussole) ; ces deux caps ne diffèrent que par le biais du capteur, une même correction vaut donc pour les deux postures.
+* **Étalonner sur un cap connu** (la boussole d'une autre appli du téléphone, une direction dont on connaît le cap) : on pose le téléphone à plat et immobile, on « fixe » le cap du capteur, on saisit le cap de référence. Correction = référence − capteur, par le plus court chemin (358° → 2° = +4°).
+  Refusé si le capteur bouge de plus de 3° ; une correction de plus de 20° demande une seconde pression pour être confirmée (c'est bien plus que la déclinaison habituelle : souvent une erreur de saisie ou un téléphone près d'une masse métallique).
+* **Étalonner sur un repère de la carte** : on choisit sur une carte (Plans, Google Maps, OsmAnd…) un repère net à plus de 300 m, on appuie longuement dessus, on copie ses coordonnées et on les colle (degrés décimaux : `48.8584, 2.2945`, virgule ou point décimal, `N/S/E/O`, adresse `geo:` ; on ne devine pas
+  les minutes-secondes). On le vise avec la croix de la caméra (« Viser avec la caméra » : même viseur que le Terrain, sans photo) ou, sans caméra, dos du téléphone face au repère (« Sans caméra » : cap fixé après 3 secondes, précision moindre). Le cap vers le repère est calculé depuis la position GPS (grand cercle).
+  L'erreur attendue, atan(√(précision GPS² + 10 m²) / distance), est affichée ; au-delà de 5° (repère trop proche pour la précision du GPS) c'est refusé avec la distance minimale à choisir, au-delà de 2° on prévient. Rien n'est envoyé : la carte n'est pas intégrée (pas de fond de carte hors-ligne, pas de serveur tiers), on prend les coordonnées dans l'appli de cartes déjà installée.
+* **Nord géographique** : le cap vers un repère de la carte est donné par rapport au nord géographique, donc la correction absorbe aussi la **déclinaison magnétique** du lieu (quelques degrés en Europe, jusqu'à 15–20° dans certaines régions du monde) : à refaire si l'on change de région. Les relevés du Terrain pris avec une boussole étalonnée sur une carte sont marqués
+  « nord géographique » (vue de dessus, export, réglages du relevé) ; sinon c'est le nord magnétique. Un étalonnage sur un cap connu ne change pas cette mention (c'est celle de la référence que tu as choisie).
+* **Données** : l'étalonnage est **propre à l'appareil** : il n'est pas dans la sauvegarde JSON, et une restauration ne remplace pas celui du téléphone (il serait faux sur un autre). Un relevé garde son cap corrigé et sa mention « géographique ». « Remettre à zéro » revient au cap brut.
+* **Limites** : le cap de référence est aussi précis que ta visée et que ta référence ; l'étalonnage corrige un biais, pas les perturbations locales (acier, véhicule), qui changent d'un endroit à l'autre. **Non testé sur un vrai téléphone** : seuls les capteurs simulés ont servi (voir la rubrique de test ci-dessous).
 
 ## Mettre en ligne et installer sur le téléphone
 
@@ -215,9 +231,9 @@ npm run test:e2e                   # parcours complet dans Chromium (nécessite 
 * **C. Bon sens physique** : signes du vent, symétrie du site, effet de la température, du vent de face/arrière.
 * **D. Étape 3** (38 contrôles) : Coriolis, dérive gyroscopique, multi-BC, détail dans la rubrique **Validation** de l'étape 3.
 * **E. Courbe de traînée personnalisée** (9 contrôles) : recoupement `py_ballisticcalc` (3 cas, dans la partie D) et identités exactes, voir la rubrique suivante.
-* **G. Terrain** : voir `test/modules.mjs` ci-dessous (module pur `js/terrain.js`, testé comme le moteur).
+* **G. Terrain** et **H. Boussole** : voir `test/modules.mjs` ci-dessous (modules purs `js/terrain.js` et `js/compass.js`, testés comme le moteur).
 
-`node test/modules.mjs` (185 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
+`node test/modules.mjs` (212 contrôles) : météo (requête et coordonnées arrondies, réponses valides, incomplètes ou hors plage, réseau coupé,
 délai dépassé, conversion du vent), réticule (signes, MOA, SFP, dessins), CSV (décimales, formules neutralisées), sauvegarde
 (aller-retour, fichiers invalides ou hostiles), réglages de l'étape 3 (profils d'avant l'étape 3, paliers invalides, Coriolis actif seulement si tout est connu,
 sauvegarde sans la latitude), courbe de traînée (lecture du texte collé ou du fichier, refus avec numéro de ligne, priorité courbe > paliers > BC, sauvegarde), thèmes (variables, contrastes, sélecteur) et cohérence du cache hors-ligne.
@@ -227,9 +243,12 @@ pixel → direction → pixel (500 relevés au hasard) ; **cibles à positions c
 étalonnage (retrouve 70° ; refuse les angles impossibles) ; lissage des capteurs ; vue de dessus et profil (géométrie, échelle, flèche du nord, échappement du HTML, palette d'impression) ;
 validation des relevés (champs hors plage, doublons, champs inconnus), sauvegarde sans position GPS, restauration (emplacement inconnu, doublons, plafonds), lien avec les cibles (relevé le plus récent).
 
-`node test/e2e.mjs` (209 contrôles, Chromium via Playwright, géolocalisation, API météo, caméra factice et capteurs d'orientation simulés) : parcours des trois fonctions,
+**Boussole** (partie H de `modules.mjs`, 27 contrôles) : cap de la boussole à plat, debout et penché (même cap quelle que soit la posture), lecture des coordonnées (formats acceptés, texte refusé), **cap et distance vers un repère recoupés par un calcul vectoriel indépendant** (300 couples, écart 10⁻¹⁰°),
+correction par le plus court chemin, erreur attendue et distance minimale, **capteur faussé de ± 20° retrouvé et annulé** (300 tirages), cadran, état local abîmé, étalonnage absent de la sauvegarde, mention « nord géographique » des relevés.
+
+`node test/e2e.mjs` (243 contrôles, Chromium via Playwright, géolocalisation, API météo, caméra factice et capteurs d'orientation simulés) : parcours des trois fonctions,
 échecs, hors-ligne avec le service worker, partage simulé, thèmes, petits écrans (320 px), et l'étape 3 (feuille Coriolis avec GPS simulé,
-paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude), la courbe de traînée (saisie, note en direct, import de fichier, mêmes chiffres que G7 + BC), et le **Terrain** (viseur, relevé avec capteurs et GPS simulés, photo en IndexedDB, placement des cibles par toucher avec zoom, étalonnage, lien avec Cibles, exports PNG décodés, sauvegarde / restauration, repli sans caméra, hors-ligne, 320 px, thèmes). `SHOTS=dossier` enregistre des captures.
+paliers et dérive gyroscopique dans le profil, l'écran affiche exactement ce que calcule le moteur, exports sans latitude), la courbe de traînée (saisie, note en direct, import de fichier, mêmes chiffres que G7 + BC), et le **Terrain** (viseur, relevé avec capteurs et GPS simulés, photo en IndexedDB, placement des cibles par toucher avec zoom, étalonnage, lien avec Cibles, exports PNG décodés, sauvegarde / restauration, repli sans caméra, hors-ligne, 320 px, thèmes) et la **Boussole** (cadran qui suit les capteurs simulés, étalonnage sur un cap connu avec refus et confirmation, sur un repère avec GPS simulé et viseur de visée, effet sur un relevé, sauvegarde / restauration, repli sans caméra, 320 px, thème sable). `SHOTS=dossier` enregistre des captures.
 
 À savoir :
 * Le G7 n'a **pas** de référence Strelok (tu n'en as fourni que pour le G1) : il est validé contre la bibliothèque indépendante.
@@ -278,6 +297,7 @@ js/reticle.js          réticule générique (point de visée, SVG) — sans DOM
 js/export.js           CSV, image PNG, images du Terrain (SVG → PNG, photo annotée), livraison du fichier (partage ou téléchargement)
 js/terrain.js          Terrain : capteurs → cap / inclinaison / roulis, pixel ↔ direction, étalonnage, vue de dessus et profil (SVG) — sans DOM
 js/photos.js           photos des relevés (IndexedDB, réduction à 1600 px)
+js/compass.js          Boussole : cap, lecture de coordonnées, cap et distance vers un repère, étalonnage, cadran (SVG) — sans DOM
 js/app.js              interface (6 écrans, feuilles de saisie dont Coriolis, profil, viseur et relevé du Terrain)
 fonts/  icons/         IBM Plex en local (hors-ligne), icônes
 test/                  validate.mjs (moteur), modules.mjs (modules sans DOM), e2e.mjs (navigateur)

@@ -957,6 +957,148 @@ const saveDl = async (page, sel, name) => { const [dl] = await Promise.all([page
   }
 }
 
+console.log('\n14. Boussole (réglages) : cadran, étalonnage sur un cap connu ou une carte, effet sur le Terrain');
+const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
+{
+  const { ctx, page } = await open();
+  await tab(page, 'plus');
+  check(/Non étalonnée/.test(await text(page, '[data-act=compass]')) && /BOUSSOLE/.test(await text(page, '.screen')), 'Plus : rubrique Boussole, « non étalonnée » par défaut');
+  await page.click('[data-act=compass]'); await page.waitForSelector('dialog[open] #dialRot');
+  for (let i = 0; i < 5; i++) await orient(page, [270, 0, 0]);                     // à plat, haut de l'écran vers l'est
+  await page.waitForFunction(() => /^90° est/.test(document.querySelector('#cmpHead').textContent));
+  check(/^90° est/.test(await text(page, '#cmpHead')) && (await page.getAttribute('#dialRot', 'transform')) === 'rotate(-90)' && /capteur 90°/.test(await text(page, '#cmpSub')) && !/correction/.test(await text(page, '#cmpSub')), 'cadran : à plat, haut de l\'écran vers l\'est → 90° est, rose tournée de −90°');
+  check(await page.evaluate(() => [...document.querySelectorAll('#dialRot text')].every((t) => /^rotate\(90 /.test(t.getAttribute('transform')))), 'cadran : les lettres N E S O restent droites quand la rose tourne');
+  await shot(page, '40-boussole');
+  for (let i = 0; i < 8; i++) await orient(page, [270, 90, 0]);                     // debout, caméra vers l'est : même cap
+  check(/^90° est/.test(await text(page, '#cmpHead')), 'cadran : debout, caméra vers l\'est → toujours 90°');
+  for (let i = 0; i < 8; i++) await orient(page, [300, 0, 0]);
+  await page.waitForFunction(() => /^60° /.test(document.querySelector('#cmpHead').textContent));
+  check(/^60° /.test(await text(page, '#cmpHead')) && (await page.getAttribute('#dialRot', 'transform')) === 'rotate(-60)', 'cadran : suit le téléphone (300° → cap 60°)');
+
+  // --- étalonnage sur un cap connu : le capteur lit 84°, la référence est 87°
+  for (let i = 0; i < 8; i++) await orient(page, [276, 0, 0]);
+  await page.click('#cmpKnown'); await page.waitForFunction(() => /^84\.0°/.test(document.querySelector('#cmpRaw').textContent));
+  await shot(page, '41-boussole-cap-connu');
+  await page.click('#cmpGo'); check(/entre 0° et 360°/.test(await text(page, 'dialog .err')), 'cap connu : référence absente → message, rien n\'est enregistré');
+  for (let i = 0; i < 4; i++) { await orient(page, [276, 0, 0]); await orient(page, [286, 0, 0]); }
+  await page.fill('dialog [name=ref]', '87'); await page.click('#cmpGo');
+  check(/bouge/.test(await text(page, 'dialog .err')) && (await state(page)).compass.src === '', 'cap connu : capteur instable (± 5°) → refusé, tiens le téléphone immobile');
+  for (let i = 0; i < 8; i++) await orient(page, [276, 0, 0]);
+  await page.click('#cmpGo');
+  await page.waitForFunction(() => document.querySelector('#cmpStat'));
+  let c = (await state(page)).compass;
+  check(c.src === 'known' && c.offset === 3 && c.err === null && c.at > 0, 'cap connu 87° (capteur 84°) : correction +3.0° enregistrée', JSON.stringify(c));
+  await page.waitForFunction(() => /^87° /.test(document.querySelector('#cmpHead').textContent));
+  check(/capteur 84° · correction \+3\.0°/.test(await text(page, '#cmpSub')) && /Étalonnée : \+3\.0°/.test(await text(page, '#cmpStat')) && /Étalonnée : \+3\.0°/.test(await text(page, '[data-act=compass]')), 'cadran et rubrique Plus : 87° affiché, « capteur 84° · correction +3.0° »');
+
+  // --- une grosse correction demande une confirmation
+  await page.click('#cmpKnown'); await page.fill('dialog [name=ref]', '130'); await page.click('#cmpGo');
+  check(/Correction de \+46\.0°/.test(await text(page, 'dialog .err')) && (await state(page)).compass.offset === 3, 'correction de +46° : demande de confirmation, ancien étalonnage conservé');
+  await page.fill('dialog [name=ref]', '131'); await page.click('#cmpGo');
+  check(/Correction de \+47\.0°/.test(await text(page, 'dialog .err')) && (await state(page)).compass.offset === 3, 'la référence change → la confirmation est redemandée');
+  await page.click('#cmpGo'); await page.waitForFunction(() => document.querySelector('#cmpStat'));
+  check((await state(page)).compass.offset === 47, 'confirmation → correction +47° appliquée');
+  await page.click('#cmpReset');
+  check((await state(page)).compass.src === '' && /Non étalonnée/.test(await text(page, '#cmpStat')) && (await page.locator('#cmpReset').count()) === 0, 'remise à zéro : cap brut du capteur, bouton retiré');
+
+  // --- étalonnage sur un repère de la carte : GPS simulé (48.856613, 2.352222 ± 25 m), repère à 1000 m au cap 87.3°
+  const mark = await page.evaluate(async () => { const C = await import('./js/compass.js'); return C.destination({ lat: 48.856613, lon: 2.352222 }, 87.3, 1000); });
+  const txt = `${mark.lat.toFixed(6)}, ${mark.lon.toFixed(6)}`;
+  await page.click('#cmpMap');
+  await page.fill('dialog [name=mark]', 'abc');
+  check(/illisibles/.test(await text(page, '#cmpMarkInfo')), 'repère : coordonnées illisibles signalées pendant la saisie');
+  await page.fill('dialog [name=mark]', txt);
+  await page.waitForFunction(() => /à 1000 m, cap réel 87\.3°/.test(document.querySelector('#cmpMarkInfo').textContent));
+  check(/Position : ± 25 m/.test(await text(page, '#cmpGps')) && /± 1\.[45]°/.test(await text(page, '#cmpMarkInfo')), 'repère : distance, cap réel et erreur attendue calculés depuis la position GPS', await text(page, '#cmpMarkInfo'));
+  await shot(page, '42-boussole-carte');
+  await page.click('#cmpGo'); check(/Vise d'abord/.test(await text(page, 'dialog .err')), 'repère : étalonner sans avoir visé → message');
+  await page.click('#cmpAim'); await page.waitForSelector('#cam[open]');
+  await page.waitForFunction(() => document.querySelector('#camVideo').videoWidth > 0);
+  check(/Viser le repère/.test(await text(page, '#cam .cam-h')) && (await page.locator('#cam input[type=file]').count()) === 0 && /Fixer le cap/.test(await text(page, '#camShoot')), 'viseur de visée : titre « Viser le repère », pas de photo ni de galerie, bouton « Fixer le cap »');
+  for (let i = 0; i < 6; i++) await orient(page, [275.9, 90, 0]);                   // le capteur lit 84.1° pour un cap réel de 87.3°
+  await page.waitForFunction(() => /Cap du capteur 84°/.test(document.querySelector('#camInfo').textContent) && /± \d+ m/.test(document.querySelector('#camGps').textContent));
+  await shot(page, '43-viseur-reperage');
+  await page.click('#camShoot'); await page.waitForFunction(() => !document.querySelector('#cam').open);
+  check(/84\.1°/.test(await text(page, '#cmpRaw')) && /Fixé · dispersion ± 0\.0°/.test(await text(page, '#cmpFix')) && (await state(page)).surveys.length === 0, 'visée : cap brut 84.1° fixé, aucun relevé ni photo créés');
+  await page.click('#cmpGo'); await page.waitForFunction(() => document.querySelector('#cmpStat'));
+  c = (await state(page)).compass;
+  check(c.src === 'map' && c.offset === 3.2 && c.err > 1.4 && c.err < 1.7, 'repère sur la carte : correction +3.2° (± 1.5° attendu) enregistrée', JSON.stringify(c));
+  check(/repère sur la carte \(nord géographique\)/.test(await text(page, '#cmpStat')) && /nord géographique/.test(await text(page, 'dialog .sub[role=status]')), 'la feuille dit que les relevés indiquent désormais le nord géographique');
+  await page.click('dialog [data-act=closeSheet]');
+
+  // --- le relevé du Terrain utilise le cap corrigé et le dit
+  await capture(page, [270, 90, 0]);                                                // capteur : 90° brut → 93.2° corrigé
+  let sv = await lastSurvey(page);
+  check(near(sv.heading, 93.2, 0.02) && sv.geo === true && sv.src === 'sensors', 'relevé : cap enregistré corrigé (90° brut → 93.2°), marqué « nord géographique »', `${sv.heading}`);
+  await tapAt(page, 94, 3);
+  check(/nord géographique/.test(await page.locator('svg[data-kind=top]').innerHTML()) && !/nord magnétique/.test(await page.locator('svg[data-kind=top]').innerHTML()), 'vue de dessus : « nord géographique »');
+  await page.click('[data-act=surveySheet]');
+  check(/nord géographique/.test(await text(page, 'dialog .sub')), 'réglages du relevé : cap « depuis le nord géographique »');
+  await page.click('dialog [data-act=closeSheet]');
+  await page.click('[data-act=surveyExport]');
+  check(/nord géographique/.test(await text(page, 'dialog')), 'export : « nord géographique » annoncé');
+  await page.click('dialog [data-act=closeSheet]');
+
+  // --- sauvegarde : l'étalonnage reste dans l'appareil, le relevé garde sa mention
+  await page.click('[data-act=closeSurvey]'); await tab(page, 'plus'); await page.click('[data-act=backup]');
+  const bk = await saveDl(page, 'dialog [data-act=doBackup][data-how=download]', 'e2e-boussole-backup.json');
+  const raw = bk.buf.toString('utf8'), j = JSON.parse(raw);
+  check(!/compass|"offset"/.test(raw) && j.data.surveys.length === 1 && j.data.surveys[0].geo === true, 'sauvegarde : pas d\'étalonnage de boussole (propre à l\'appareil), le relevé garde « géographique »');
+  await page.click('dialog [data-act=closeSheet]');
+  await page.click('[data-act=backup]'); await page.setInputFiles('dialog [name=file]', join(SHOTS || '/tmp', 'e2e-boussole-backup.json'));
+  await page.waitForFunction(() => /relevé\(s\) du Terrain/.test(document.querySelector('dialog #rst').textContent));
+  await page.click('dialog button[type=submit]'); await page.waitForTimeout(300);
+  c = (await state(page)).compass;
+  check(c.src === 'map' && c.offset === 3.2 && (await state(page)).surveys[0].geo === true && /Étalonnée : \+3\.2°/.test(await text(page, '[data-act=compass]')), 'restauration : l\'étalonnage de cet appareil est conservé, le relevé aussi', JSON.stringify(c));
+
+  // --- rechargement : l'étalonnage persiste ; remise à zéro → relevés suivants en nord magnétique
+  await page.reload(); await page.waitForSelector('nav'); await tab(page, 'plus');
+  check(/Étalonnée : \+3\.2°/.test(await text(page, '[data-act=compass]')), 'après rechargement : étalonnage conservé');
+  await page.click('[data-act=compass]'); await page.waitForSelector('#cmpReset'); await page.click('#cmpReset'); await page.click('dialog [data-act=closeSheet]');
+  await capture(page, [270, 90, 0]); sv = await lastSurvey(page);
+  await tapAt(page, 94, 3);
+  check(near(sv.heading, 90, 0.02) && !('geo' in sv) && /nord magnétique/.test(await page.locator('svg[data-kind=top]').innerHTML()), 'sans étalonnage : cap brut (90°), pas de mention géographique, « nord magnétique »');
+  await ctx.close();
+}
+{
+  // --- repli sans caméra : compte à rebours de 3 s, puis cap fixé ; repère trop proche refusé
+  const { ctx, page } = await open();
+  await tab(page, 'plus'); await page.click('[data-act=compass]'); await page.waitForSelector('dialog[open] #dialRot');
+  const near_ = await page.evaluate(async () => { const C = await import('./js/compass.js'); return C.destination({ lat: 48.856613, lon: 2.352222 }, 10, 120); });
+  await page.waitForFunction(() => /indisponibles/.test(document.querySelector('#cmpSub').textContent), null, { timeout: 5000 });
+  check(/Capteurs d'orientation indisponibles/.test(await text(page, '#cmpSub')), 'sans capteur d\'orientation : message clair dans la boussole');
+  await page.click('#cmpMap'); await page.fill('dialog [name=mark]', `${near_.lat.toFixed(6)}, ${near_.lon.toFixed(6)}`);
+  await page.click('#cmpNoCam'); await page.waitForTimeout(3300);
+  check(/indisponibles/.test(await text(page, 'dialog .err')) && (await page.locator('#cmpNoCam').isEnabled()), 'repli sans caméra : pas de capteur → message, bouton réutilisable');
+  for (let i = 0; i < 6; i++) await orient(page, [350, 90, 0]);                     // capteur : 10° brut
+  await page.click('#cmpNoCam');
+  check(/^3$/.test((await text(page, '#cmpNoCam')).trim()), 'repli sans caméra : compte à rebours de 3 secondes (le doigt ne fait pas bouger le cap)');
+  await page.waitForFunction(() => /Fixé/.test(document.querySelector('#cmpFix').textContent), null, { timeout: 6000 });
+  await page.click('#cmpGo');
+  check(/trop proche/.test(await text(page, 'dialog .err')) && /plus de 310 m/.test(await text(page, 'dialog .err')) && (await state(page)).compass.src === '', 'repère à 120 m avec un GPS à ± 25 m : refusé, « plus de 310 m »', await text(page, 'dialog .err'));
+  await page.click('#cmpBack'); await page.click('dialog [data-act=closeSheet]');
+  await ctx.close();
+}
+{
+  // --- petit écran et thèmes
+  const small = await browser.newContext({ viewport: { width: 320, height: 640 }, serviceWorkers: 'block', permissions: ['camera', 'geolocation'], geolocation: { latitude: 48.85, longitude: 2.35, accuracy: 30 } });
+  const page = await small.newPage();
+  page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
+  await page.goto(BASE); await page.waitForSelector('nav');
+  await patchState(page, () => { s.theme = 'sable'; });
+  await tab(page, 'plus'); await page.click('[data-act=compass]'); await page.waitForSelector('#dialRot');
+  for (let i = 0; i < 5; i++) await orient(page, [270, 0, 0]);
+  const fill = await page.evaluate(() => getComputedStyle(document.querySelector('#dialRot text')).fill);
+  check(await noOverflow(page) && /^rgb/.test(fill), 'boussole à 320 px, thème sable : rien ne déborde, cadran aux couleurs du thème', fill);
+  await shot(page, '44-boussole-sable-320');
+  await page.click('#cmpKnown'); const o1 = await noOverflow(page);
+  await page.click('#cmpBack'); await page.click('#cmpMap'); const o2 = await noOverflow(page);
+  await page.click('#cmpAim'); await page.waitForSelector('#cam[open]');
+  const o3 = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth && document.querySelector('#cam').scrollWidth <= window.innerWidth);
+  check(o1 && o2 && o3, 'cap connu, repère de la carte et viseur de visée à 320 px : pas de débordement');
+  await small.close();
+}
+
 console.log(`\n${problems.length ? 'Erreurs de page :\n  ' + problems.join('\n  ') + '\n' : ''}`);
 check(problems.length === 0, 'aucune erreur JavaScript ni erreur console pendant tout le parcours');
 await browser.close(); server.close();

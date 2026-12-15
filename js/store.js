@@ -37,7 +37,9 @@ export function defaults() {
     theme: 'dark', wake: true,
     coriolis: { on: false, lat: null },         // la latitude n'est jamais écrite dans la sauvegarde (voir exportData)
     // Terrain (étape 4) : relevés (voir checkSurvey) ; les photos sont dans IndexedDB (js/photos.js), pas ici
-    surveys: [], terrain: { fov: FOV_DEFAULT }
+    surveys: [], terrain: { fov: FOV_DEFAULT },
+    // Boussole (réglages) : correction du cap des capteurs, propre à l'appareil (voir compassOf et exportData)
+    compass: { offset: 0, src: '', at: 0, err: null }
   };
 }
 
@@ -58,9 +60,10 @@ export const UNIT_KEYS = ['clicks', 'mrad', 'moa', 'cm'];
 
 // Fichier de sauvegarde. La position GPS n'en fait pas partie : un fichier qu'on envoie ne doit pas dire où on tire.
 // Pour la même raison la latitude du réglage Coriolis n'y est pas : seul « activé ou non » est conservé, et les relevés du Terrain
-// n'emportent ni la position GPS du poste de tir ni leur photo (elle reste dans l'appareil).
+// n'emportent ni la position GPS du poste de tir ni leur photo (elle reste dans l'appareil). L'étalonnage de la boussole est celui de cet
+// appareil : il ne suit pas la sauvegarde sur un autre téléphone.
 export function exportData(state) {
-  const { weather: w, coriolis: c, surveys, ...rest } = state;
+  const { weather: w, coriolis: c, surveys, compass, ...rest } = state;
   const data = JSON.parse(JSON.stringify({ ...rest, weather: { T: w.T, P: w.P, RH: w.RH, at: w.at, src: 'manual' }, coriolis: { on: !!(c && c.on) },
     surveys: (surveys || []).map(({ pos, ...sv }) => sv) }));
   return { app: 'balistique', v: 1, exportedAt: new Date().toISOString(), data };
@@ -151,7 +154,8 @@ const cut = (x, n) => String(x).slice(0, n);
 
 // Relevé d'un fichier (entrée non fiable) → relevé propre, ou Error en français. Pas de ...raw : seuls les champs connus passent.
 // w, h : taille de la photo (px) ; fov : champ de vision du grand côté (°) ; heading, pitch, roll : attitude de l'appareil (°) ;
-// marks : cibles placées { tid, u, v } (fractions de la largeur et de la hauteur de la photo) ; pos : position du poste de tir (jamais sauvegardée).
+// marks : cibles placées { tid, u, v } (fractions de la largeur et de la hauteur de la photo) ; pos : position du poste de tir (jamais sauvegardée) ;
+// geo : vrai si le cap est rapporté au nord géographique (sinon nord magnétique).
 export function checkSurvey(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('Relevé du Terrain illisible.');
   const name = str(raw.name, 'Relevé'), who = `Relevé « ${cut(name, 30)} » : `;
@@ -169,6 +173,7 @@ export function checkSurvey(raw) {
     heading: ((num_('heading', -720, 720) % 360) + 360) % 360, pitch: num_('pitch', -90, 90), roll: num_('roll', -180, 180),
     src: raw.src === 'sensors' ? 'sensors' : 'manual',
     pos: p && fin(p.lat, -90, 90) && fin(p.lon, -180, 180) ? { lat: p.lat, lon: p.lon, acc: fin(p.acc, 0, 1e6) ? p.acc : 0 } : null,
+    ...(raw.geo === true ? { geo: true } : {}),                         // cap rapporté au nord géographique (boussole étalonnée sur une carte)
     marks: [...marks.values()]
   };
 }
@@ -253,6 +258,14 @@ export function reticleOf(p) {
 export function bandsOf(p) {
   const a = Array.isArray(p.bcBands) ? p.bcBands.filter((b) => b && fin(b.v, 1, 1500) && fin(b.bc, 0.01, 2)) : [];
   return a.length >= 2 ? a.map((b) => ({ v: b.v, bc: b.bc })).sort((x, y) => y.v - x.v).slice(0, MAX_BANDS) : [];
+}
+
+// Étalonnage de la boussole : correction (°) à ajouter au cap des capteurs. src : '' (aucun) | 'known' (cap connu) | 'map' (repère de la carte).
+// Valeurs lues dans l'état local : tout ce qui est invalide revient à « non étalonnée ».
+export function compassOf(state) {
+  const c = (state && state.compass) || {};
+  if (!['known', 'map'].includes(c.src) || !fin(c.offset, -180, 180)) return { offset: 0, src: '', at: 0, err: null };
+  return { offset: c.offset, src: c.src, at: fin(c.at, 0, 4e12) ? c.at : 0, err: fin(c.err, 0, 90) ? c.err : null };
 }
 
 // Réglage Coriolis : actif seulement si activé ET latitude ET cap de tir connus (jamais de valeur inventée).
